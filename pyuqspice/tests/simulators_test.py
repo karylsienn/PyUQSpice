@@ -315,7 +315,21 @@ class RunnerTests(TemporaryFolderTest):
             os.chmod(path, 0o644)  # Wine does not need the permission to execute it
         self.assertEqual(LTPathFinder.find_exe_ltspice_path(), path)
         runner = get_runner("ltspice")
-        self.assertEqual(runner._command("folder", "a b.net", "a b.raw", "a b.log", False), ["wine", path, "-b", "a b.net"])
+        self.assertEqual(runner._command("a b.net", "a b.raw", "a b.log", False), ["wine", path, "-b", "a b.net"])
+
+    @unittest.skipIf(sys.platform == "win32", "Paths of macOS")
+    def test_ltspice_for_macos(self):
+        contents = os.path.join(os.path.realpath(self.folder), "LTspice.app", "Contents")
+        program = os.path.join(contents, "MacOS", "LTspice")
+        wine = os.path.join(contents, "SharedSupport", "ltspice", "bin", "wine")
+        for path in (program, wine):
+            os.makedirs(os.path.dirname(path))
+        self.write(program, "")
+        with unittest.mock.patch.object(sys, "platform", "darwin"):
+            self.assertEqual(LTPathFinder.launch_command(program), [program])  # Older versions
+            self.write(wine, "")
+            command = LTPathFinder.launch_command(program)
+        self.assertEqual((command[0], command[-1]), (wine, "C:\\Program Files\\ADI\\LTspice\\LTspice.exe"))
 
     def test_old_raw_file_is_not_a_result(self):
         class DoesNothing(SpiceRunner):
@@ -325,7 +339,7 @@ class RunnerTests(TemporaryFolderTest):
             def _find(cls, path):
                 return sys.executable
 
-            def _command(self, folder, file, raw, log, ascii):
+            def _command(self, file, raw, log, ascii):
                 return [self._path, "-c", "print('hello')"]
 
         netlist = self.write("test.cir", "* title\n")

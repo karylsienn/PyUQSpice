@@ -58,7 +58,8 @@ class LTPathFinder:
     @staticmethod
     def find_exe_ltspice_path(ltspice_path=None):
         if sys.platform == 'darwin':
-            candidates = ["/Applications/LTspice.app/Contents/MacOS/LTspice"]
+            candidates = ["/Applications/LTspice.app/Contents/MacOS/LTspice",
+                          "/Applications/LTspice*.app/Contents/MacOS/LTspice"]
         elif sys.platform == 'win32':
             candidates = [
                 "C:\\Program Files\\ADI\\LTspice\\LTspice.exe",
@@ -78,7 +79,18 @@ class LTPathFinder:
 
     @staticmethod
     def launch_command(ltspice_path):
-        """Beginning of the command that starts LTspice, as a list. On Linux it needs wine."""
+        """
+        Beginning of the command that starts LTspice, as a list. On Linux it needs wine.
+
+        Newer versions for macOS are the Windows program with an own copy of wine. The program in
+        `Contents/MacOS` then ignores the netlist and reports success, so wine is started directly.
+        """
+        if sys.platform == 'darwin':
+            contents = os.path.dirname(os.path.dirname(os.path.realpath(ltspice_path)))
+            wine = os.path.join(contents, 'SharedSupport', 'ltspice', 'bin', 'wine')
+            if os.path.exists(wine):
+                return [wine, '--bottle', 'ltspice', '--wait-children',
+                        'C:\\Program Files\\ADI\\LTspice\\LTspice.exe']
         if sys.platform == 'linux' and ltspice_path.lower().endswith('.exe'):
             return ['wine', ltspice_path]
         return [ltspice_path]
