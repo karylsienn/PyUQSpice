@@ -7,7 +7,27 @@ from typing import Tuple, Dict
 
 DISTR_KEY = 'distribution'
 PARAM_KEY = 'parameters'
-ACCEPTED_DISTRIBUTIONS = ['NORMAL', 'UNIFORM', 'BETA', 'GAMMA']
+
+
+def _normal(p: dict) -> ot.Normal:
+    if ('sd' in p) == ('var' in p):
+        raise ValueError("Give a normal variable either 'sd' (standard deviation) or 'var' (variance).")
+    return ot.Normal(p['mu'], p['sd'] if 'sd' in p else p['var'] ** 0.5)
+
+
+def _beta(p: dict) -> ot.Beta:
+    # 'a' and 'b' are the shape parameters; the variable lies between 'min' and 'max'.
+    return ot.Beta(p['a'], p['b'], p.get('min', 0.0), p.get('max', 1.0))
+
+
+# To support another distribution, add a function that builds it from its parameters.
+DISTRIBUTION_BUILDERS = {
+    'NORMAL': _normal,
+    'UNIFORM': lambda p: ot.Uniform(p['min'], p['max']),
+    'BETA': _beta,
+    'GAMMA': lambda p: ot.Gamma(p['alpha'], p['beta']),
+}
+ACCEPTED_DISTRIBUTIONS = list(DISTRIBUTION_BUILDERS)
 
 
 class ExperimentalDesigner:
@@ -44,26 +64,10 @@ class ExperimentalDesigner:
 
     @staticmethod
     def _recognize_distributions(var: dict):
-        distr = var[DISTR_KEY].upper()
-
-        if distr not in ACCEPTED_DISTRIBUTIONS:
+        build = DISTRIBUTION_BUILDERS.get(var[DISTR_KEY].upper())
+        if build is None:
             raise ValueError(f"The only accepted distributions are: {', '.join(ACCEPTED_DISTRIBUTIONS)}.")
-
-        parameters = var[PARAM_KEY]
-        if distr == 'NORMAL':
-            if ('sd' in parameters) == ('var' in parameters):
-                raise ValueError("Give a normal variable either 'sd' (standard deviation) or 'var' (variance).")
-            sd = parameters['sd'] if 'sd' in parameters else parameters['var'] ** 0.5
-            return ot.Normal(parameters['mu'], sd)
-        elif distr == 'UNIFORM':
-            return ot.Uniform(parameters['min'], parameters['max'])
-        elif distr == 'BETA':
-            # 'a' and 'b' are the shape parameters; the variable lies between 'min' and 'max'.
-            return ot.Beta(parameters['a'], parameters['b'], parameters.get('min', 0.0), parameters.get('max', 1.0))
-        elif distr == 'GAMMA':
-            return ot.Gamma(parameters['alpha'], parameters['beta'])
-        else:
-            raise NotImplementedError('Other distributions are not implemented yet.')
+        return build(var[PARAM_KEY])
 
 
 class PCArchitect:
@@ -91,19 +95,16 @@ class PCArchitect:
         )
 
     def get_mean(self, pc_expansion: Tuple[ot.metamodel.FunctionalChaosResult] = None) -> pd.DataFrame:
-        if not pc_expansion and not self.pc_expansion:
-            raise ValueError("There is not Polynomial Chaos Expansion to compute the mean.")
-        elif pc_expansion:
-            # Use the provided list of PC expansions to provide the means.
-            means = [np.asarray(pc.getCoefficients()[0]) for pc in pc_expansion]
-            description = pc_expansion[0].getMetaModel().getOutputDescription()
-        else:
-            # Use the last created PC expansion
-            means = [np.asarray(pc.getCoefficients()[0]) for pc in self.pc_expansion]
-            description = self.pc_expansion[0].getMetaModel().getOutputDescription()
+        # Without an argument, use the last expansions that were computed.
+        expansions = pc_expansion or self.pc_expansion
+        if not expansions:
+            raise ValueError("There is no Polynomial Chaos expansion to compute the mean.")
+        return pd.DataFrame([self._mean_by_output(result) for result in expansions])
 
-        means_pd = pd.DataFrame(means, columns=[str(name) for name in description])
-        return means_pd
+    @staticmethod
+    def _mean_by_output(result: ot.FunctionalChaosResult) -> Dict[str, float]:
+        names = result.getOutputSample().getDescription()
+        return dict(zip(map(str, names), ot.FunctionalChaosRandomVector(result).getMean()))
 
     def get_confidence_interval(self,
                                 level: str | int | float = '95',
@@ -253,7 +254,7 @@ class PCArchitect:
                 part_df = np.asarray(output_samples.loc[[t]])
                 pc_expansion = self._compute_pc_expansion(input_samples=np.asarray(input_samples),
                                                           output_samples=np.asarray(part_df),
-                                                          output_description=tuple(x for x in output_columns if x != x_name),
+                                                          output_description=tuple(output_samples.columns),
                                                           max_total_degree=max_total_degree)
                 pc_list[i] = pc_expansion
 
@@ -291,6 +292,12 @@ class PCArchitect:
                               output_description: Tuple[str],
                               max_total_degree: int
                               ) -> ot.FunctionalChaosResult:
+        # OpenTURNS copies the names from the samples to the expansion and its metamodel.
+        input_samples = ot.Sample(input_samples)
+        input_samples.setDescription(self.experimental_designer.distribution.getDescription())
+        output_samples = ot.Sample(output_samples)
+        output_samples.setDescription(output_description)
+
         selection_algorithm = ot.LeastSquaresMetaModelSelectionFactory()
         least_squares = ot.LeastSquaresStrategy(input_samples,
                                                 output_samples,
@@ -304,9 +311,4 @@ class PCArchitect:
                                               basis_strategy,
                                               least_squares)
         pc_algo.run()
-        pc_expansion = pc_algo.getResult()
-        metamodel = pc_expansion.getMetaModel()
-        metamodel.setOutputDescription(output_description)
-        metamodel.setInputDescription(self.experimental_designer.distribution.getDescription())
-        pc_expansion.setMetaModel(metamodel)
-        return pc_expansion
+        return pc_algo.getResult()

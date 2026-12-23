@@ -4,7 +4,7 @@ from .pathfinder import LTPathFinder
 from .readers import NetlistReader
 import re 
 import subprocess
-from random import random
+from secrets import randbits
 import pandas as pd
 from typing import List
 
@@ -24,7 +24,7 @@ def _find_insertion_index(netlist: List[str]) -> int:
 class Sweeper:
     """Adds sweep to the LTSpice netlist."""
     def __init__(self):
-        self.hash = hash(random())
+        self.hash = randbits(60)
         self._default_enter_line = "* Sweep added by Sweeper"
         self._default_exit_line = "* Finished sweep by Sweeper"
         self.enter_line = f"{self._default_enter_line} {self.hash}"
@@ -34,33 +34,24 @@ class Sweeper:
         return self.hash
 
     @staticmethod
-    def _create_sweep_command(input_samples: pd.DataFrame, sweep_param_name):
+    def _sweep_lines(samples: pd.DataFrame, step_name: str) -> List[str]:
         """
-        Creates the sweep command based on the rows of the `input_samples`
+        One `.step` line that counts the rows of `samples`, then one `.param` line per column.
+
+        Each parameter is a lookup table from the step number to the value in that row.
         """
-        nrows = len(input_samples)
-
-        # First line .step command
-        nsamples_str = " ".join([str(x + 1) for x in range(nrows)])
-        param_line = f".step param {sweep_param_name} list {nsamples_str}"
-
-        # lambda for pasting the index with the value with a comma
-        values_fn = lambda inpt: ','.join(
-            str(idx) + ',' + str(val)
-            for idx, val in zip(range(1, nrows + 1), inpt))
-
-        # Parameters command for the sweep
-        values_lines = [
-            f".param {col} table({sweep_param_name}, {values_fn(input_samples[col])})"
-            for col in input_samples]
-
-        return param_line, values_lines
+        steps = range(1, len(samples) + 1)
+        lines = [f".step param {step_name} list {' '.join(map(str, steps))}"]
+        for name, values in samples.items():
+            points = ",".join(f"{step},{value}" for step, value in zip(steps, values))
+            lines.append(f".param {name} table({step_name}, {points})")
+        return lines
 
     def add_sweep(self, netlist_path: str, input_samples: pd.DataFrame, sweep_param_name='Rx'):
         """
         Appends the netlist with sweep command created from the `input_samples`.
         """
-        param, values = self._create_sweep_command(input_samples, sweep_param_name)
+        sweep = self._sweep_lines(input_samples, sweep_param_name)
         # Read the netlist
         try:
             netlist = NetlistReader.read(netlist_path)  # Hard encoding now.
@@ -68,7 +59,7 @@ class Sweeper:
             raise e
 
         idx = _find_insertion_index(netlist)
-        netlist[idx:idx] = [self.enter_line, param, *values, self.exit_line]
+        netlist[idx:idx] = [self.enter_line, *sweep, self.exit_line]
         try:
             NetlistCreator.write_netlist_lines(netlist, netlist_path)
             return True
@@ -182,7 +173,7 @@ class NGSpiceSweeper(Sweeper):
 class ConstAdd:
 
     def __init__(self):
-        self._hash = hash(random())
+        self._hash = randbits(60)
         self._default_enter_line = "* Parameters added by ConstAdd"
         self._default_exit_line = "* Finished adding by ConstAdd"
         self._enter_line = f"{self._default_enter_line} {self._hash}"
@@ -254,11 +245,11 @@ class NetlistCreator:
     """Creates the netlist from the ASC file."""
     @staticmethod
     def create(asc_file, ltspice_path=None):
-        ltpath = LTPathFinder.find_exe_ltspice_path(ltspice_path)
+        launcher = LTPathFinder.launch_command(LTPathFinder.find_exe_ltspice_path(ltspice_path))
         timeout = 20
         pre, ext = os.path.splitext(asc_file)
         if sys.platform in ('win32', 'linux'):
-            cmd = LTPathFinder.launch_command(ltpath) + ['-netlist', asc_file]
+            cmd = launcher + ['-netlist', asc_file]
             # Run a command to do it
             try:            
                 A = subprocess.run(cmd, check=True,
@@ -295,14 +286,9 @@ class NetlistCreator:
                 raise NotImplementedError("Platforms other than Mac, Windows and Linux (wine) are not implemented yet.")
 
         try:
-            netlist_lines = [line + '\n' for line in netlist_lines]
-            for elements in range(len(netlist_lines)):
-                if '�' in netlist_lines[elements]:
-                    netlist_lines[elements] = netlist_lines[elements].replace('�', 'u')
-
             with open(netlist_path, 'w', encoding=encoding) as netlist:
-                netlist.writelines(netlist_lines)
-            netlist.close()
+                for line in netlist_lines:
+                    print(line, file=netlist)
             return True
         except Exception as e:
             raise e
