@@ -27,8 +27,61 @@ jobs:
         python-version: ${{ matrix.python-version }}
     - name: Install with the uncertainty analyses
       run: python -m pip install -e ".[uq,dev]"
+    - name: Install NGSpice
+      if: runner.os == 'Linux'
+      run: sudo apt-get update && sudo apt-get install -y ngspice
     - name: Run the tests
       run: python -m pytest
+
+  simulators:
+    name: Real simulators on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # LTspice and QSPICE are not run here: somebody has to accept their licenses. Their tests run
+        # on computers where they are installed.
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    defaults:
+      run:
+        shell: bash
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      with:
+        python-version: "3.13"
+    - name: Install the package
+      run: python -m pip install -e ".[dev]"
+    # The variables with the paths make the tests fail, instead of skip, if a simulator is missing
+    - name: Install NGSpice and Xyce
+      if: runner.os == 'Linux'
+      env:
+        MICROMAMBA: https://github.com/mamba-org/micromamba-releases/releases/download/2.10.0-1/micromamba-linux-64
+        CHECKSUM: 73ffc9f5294c552c6abf3c647a014e3076a19e6dccd01286302e923a1cba9d1d
+      run: |
+        sudo apt-get update && sudo apt-get install -y ngspice
+        echo "NGSPICE_PATH=$(command -v ngspice)" >> "$GITHUB_ENV"
+        cd "$RUNNER_TEMP"
+        curl -sSfL "$MICROMAMBA" -o micromamba
+        echo "$CHECKSUM  micromamba" | sha256sum --check
+        chmod +x micromamba
+        ./micromamba create -y -q -r mamba -n xyce --override-channels -c conda-forge -c vlsida-eda xyce=7.4 suitesparse=5
+        echo "XYCE_PATH=$PWD/mamba/envs/xyce/bin/Xyce" >> "$GITHUB_ENV"
+    - name: Install NGSpice with conda
+      if: runner.os == 'Windows'
+      run: |
+        folder="${RUNNER_TEMP//\\//}/ngspice"
+        "${CONDA//\\//}/Scripts/conda.exe" create -y -q -p "$folder" --override-channels -c conda-forge ngspice
+        echo "NGSPICE_PATH=$folder/Library/bin/ngspice_con.exe" >> "$GITHUB_ENV"
+    - name: Install NGSpice with Homebrew
+      if: runner.os == 'macOS'
+      run: |
+        brew install ngspice
+        echo "NGSPICE_PATH=$(brew --prefix)/bin/ngspice" >> "$GITHUB_ENV"
+    - name: Run the simulators
+      run: python -m pytest -rs pyuqspice/tests/simulators_test.py
 
   basic-install:
     name: Built package without OpenTURNS
