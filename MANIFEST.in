@@ -1,0 +1,4 @@
+prune pyuqspice/tests
+prune pyuqspice/test_files
+prune .github
+prune .vscode

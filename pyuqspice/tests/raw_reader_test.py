@@ -1,6 +1,3 @@
-from distutils.log import warn
-from logging import warning
-from select import select
 import unittest 
 import numpy as np
 import warnings, os, sys
