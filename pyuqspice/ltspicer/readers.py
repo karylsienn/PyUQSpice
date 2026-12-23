@@ -4,12 +4,15 @@ import argparse
 import os
 import re
 import warnings
+from pathlib import Path
 from typing import List, Tuple
 
 import numpy as np
 import pandas as pd
 
 from .rawfile import ENC_UTF8, ENC_UTF16LE, analysis_from_plotname, read_plots
+
+ENC_LATIN1 = 'latin-1'
 
 
 def complex_to_re_im(column: pd.Series) -> pd.DataFrame:
@@ -70,31 +73,23 @@ class NetlistReader(InputReader):
 
     @staticmethod
     def read(netlist_path: str) -> List[str]:
-        # Assert the file exists.
-        if os.path.exists(netlist_path):
-            # Parse the file and return a list of strings
-            try:
-                encoding = NetlistReader.guess_encoding(netlist_path)
-            except UnicodeDecodeError as e:
-                raise e
-
-            with open(netlist_path, 'r', encoding=encoding, errors='replace') as netlist:
-                netlist_lines = netlist.readlines()
-                netlist_lines = [line.strip("\r\n") for line in netlist_lines]
-            netlist.close()
-            return netlist_lines
-
-        else:
-            raise FileNotFoundError("There was a problem reading your file.")
+        text = Path(netlist_path).read_text(encoding=NetlistReader.guess_encoding(netlist_path))
+        return text.removesuffix("\n").split("\n") if text else []
 
     @staticmethod
     def guess_encoding(netlist_path: str) -> str:
         # The first line is a title and can be anything. LTspice starts it with an asterisk.
-        with open(netlist_path, 'rb') as netlist:
-            first_bytes = netlist.read(2)
-        if first_bytes in (b'\xff\xfe', b'\xfe\xff'):  # With a byte order mark
+        content = Path(netlist_path).read_bytes()
+        if content[:2] in (b'\xff\xfe', b'\xfe\xff'):  # With a byte order mark
             return 'utf-16'
-        return ENC_UTF16LE if first_bytes[1:] == b'\0' else ENC_UTF8
+        if content[1:2] == b'\0':
+            return ENC_UTF16LE
+        try:
+            content.decode(ENC_UTF8)
+            return ENC_UTF8
+        except UnicodeDecodeError:
+            # Older LTspice versions write the micro sign as a single byte. Latin-1 keeps every byte as it is.
+            return ENC_LATIN1
 
 
 class CircuitReader(InputReader):
