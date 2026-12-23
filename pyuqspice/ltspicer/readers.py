@@ -599,7 +599,7 @@ def parse_and_save(
         **kwargs):
     """The main function. Reads the file and saves the results to a csv file."""
 
-    if objstr == "RawReader" and re.search(r"\.raw$", infile):
+    if objstr == "RawReader" and re.search(r"\.q?raw$", infile):
 
         # Create an instance of a reader
         reader = RawReader(infile)
@@ -615,7 +615,7 @@ def parse_and_save(
 
         # Store the dataframe in a file
         if len(outfile) == 0:
-            outfile = re.sub(".raw", ".csv", infile)
+            outfile = re.sub(r"\.q?raw$", ".csv", infile)
         data.to_csv(outfile, index=False)
         print("Saved.")
 
