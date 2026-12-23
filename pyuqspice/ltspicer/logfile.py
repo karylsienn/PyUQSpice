@@ -35,8 +35,10 @@ _LTSPICE_FAILED = re.compile(r"^Measurement:? \"?(?P<name>\w+)\"? FAIL", re.IGNO
 _LTSPICE_TABLE = re.compile(r'^Measurement:\s*(?P<name>\w+)\s*$', re.IGNORECASE)
 
 # vmax                =  4.769877e-01 at=  1.297318e-03
-_NGSPICE_LINE = re.compile(rf'^(?P<name>\w+)\s+=\s+(?P<value>{_NUMBER})(?P<limits>(?:\s+(?:at|from|to|targ|trig)=\s*{_NUMBER})*)\s*$',
-                           re.IGNORECASE)
+# The name is filled up to 20 characters, unlike in the output of the command `print`.
+_NGSPICE_LINE = re.compile(
+    rf'^(?=\w+ *(?<=.{{20}})=)(?P<name>\w+) *=\s+(?P<value>failed|{_NUMBER})'
+    rf'(?P<limits>(?:\s+(?:at|with|from|to|targ|trig)=\s*{_NUMBER})*)\s*$', re.IGNORECASE)
 _NGSPICE_FAILED = re.compile(r'^\s*\.meas(?:ure)?\s+\w+\s+(?P<name>\w+)\b.*failed!', re.IGNORECASE)
 
 _COMPLEX = re.compile(r'^\((?P<first>[^,]+?)(?P<db>dB)?,\s*(?P<second>[^°Â)]+)(?P<degrees>Â?°)?\)$', re.IGNORECASE)
@@ -89,6 +91,15 @@ def _read_lines(path) -> List[str]:
     return text.splitlines()
 
 
+def _free_name(name, suffix, taken):
+    """Returns `name`, with the suffix (and a number, if needed) if it is already `taken`."""
+    candidate, number = name, 1
+    while candidate in taken:
+        candidate = f"{name}_{suffix}{number if number > 1 else ''}"
+        number += 1
+    return candidate
+
+
 class LogReader:
     """Reads the steps from a log file. The results are read by the derived classes."""
 
@@ -120,9 +131,10 @@ class LogReader:
         """Returns the values of the stepped parameters, with one row for each step.
 
         The steps have the same numbers as in `RawReader`. Without steps there is one row and
-        only the column `step`.
+        only the column `step`. A parameter with the name `step` is in the column `step_param`.
         """
         steps = pd.DataFrame(self._steps or [{}])
+        steps = steps.rename(columns={'step': _free_name('step', 'param', ['step', *steps.columns])})
         steps.insert(0, 'step', range(1, len(steps) + 1))
         return steps
 
@@ -151,7 +163,8 @@ class MeasurementReader(LogReader):
 
         The columns are `step`, the stepped parameters (if known) and the measurements. A failed
         measurement is NaN. For a condition (`WHEN`) the result is the time or frequency at which it is met.
-        Complex results of `.ac` are complex numbers and not decibels.
+        Complex results of `.ac` are complex numbers and not decibels. If the name of a measurement is
+        already the name of another column, such as a parameter, its column is `<name>_meas`.
 
         Parameters
         ----------
@@ -160,15 +173,17 @@ class MeasurementReader(LogReader):
             of the measurement
         """
         df = self.get_steps()
-        columns = {}
+        columns = []
         for name in self._names:
-            columns[name] = self._results[name]
+            columns.append((name, self._results[name]))
             if limits:
-                columns.update({key: self._limits[key] for key in (f'{name}_from', f'{name}_to', f'{name}_at')
-                                if key in self._limits})
-        for name, values in columns.items():
-            # A measurement can have the name of a parameter
-            df[name if name not in df else f'{name}_meas'] = [values.get(step, math.nan) for step in df['step']]
+                columns += [(key, self._limits[key]) for key in (f'{name}_from', f'{name}_to', f'{name}_at')
+                            if key in self._limits]
+        names = {name for name, _ in columns}
+        for name, values in columns:
+            if name in df:  # Do not replace the other column, and leave the names of the following ones free
+                name = _free_name(name, 'meas', names.union(df.columns))
+            df[name] = [values.get(step, math.nan) for step in df['step']]
         return df
 
     def _add(self, name, step, value, **limits):
@@ -191,7 +206,7 @@ class MeasurementReader(LogReader):
                 in_ngspice = True
                 continue
             if in_ngspice:
-                in_ngspice = self._parse_ngspice_line(line, step)
+                self._parse_ngspice_line(line, step)
                 continue
 
             match = _LTSPICE_TABLE.match(line)
@@ -206,20 +221,21 @@ class MeasurementReader(LogReader):
             self._parse_ltspice_line(line)
 
     def _parse_ngspice_line(self, line, step):
-        """Returns False after the last line of the results."""
+        """Reads a result. Other lines, such as different error messages, can be between the results."""
         failed = _NGSPICE_FAILED.match(line)
         if failed:
             self._add(failed.group('name').lower(), step, math.nan)
-            return True
+            return
         match = _NGSPICE_LINE.match(line)
         if match:
             limits = {key.lower(): value for key, value in
                       re.findall(rf'(\w+)=\s*({_NUMBER})', match.group('limits'), re.IGNORECASE)}
             if 'trig' in limits:
                 limits = {'from': limits['trig'], 'to': limits.get('targ')}
-            self._add(match.group('name'), step, parse_number(match.group('value')), **limits)
-            return True
-        return not line.strip() or line.startswith('Error: measure')
+            limits.pop('with', None)
+            value = match.group('value')
+            self._add(match.group('name'), step, math.nan if value.lower() == 'failed' else parse_number(value),
+                      **limits)
 
     def _parse_ltspice_line(self, line):
         match = _LTSPICE_LINE.match(line)
@@ -292,7 +308,7 @@ class FourierAnalysisReader(LogReader):
     def _with_parameters(self, df):
         steps = self.get_steps()
         for position, name in enumerate(steps.columns[1:], start=1):
-            df.insert(position, name if name not in df else f'{name}_step',
+            df.insert(position, _free_name(name, 'param', [*df.columns, *steps.columns.drop(name)]),
                       df['step'].map(steps.set_index('step')[name]))
         return df
 

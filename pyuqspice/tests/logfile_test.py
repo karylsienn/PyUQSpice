@@ -177,6 +177,19 @@ class LTspiceFourierTests(LogFileTest):
             self.assertEqual(list(summary["thd_all"]), [0.048766] * 2)
 
 
+class ParameterNameTests(LogFileTest):
+
+    def test_fourier_with_parameters_named_like_its_columns(self):
+        log = LTSPICE_FOURIER.format(distortion="Total Harmonic Distortion: 0.1%(0.2%)").replace(
+            ".step r=", ".step step=7 phase=8 r=")
+        reader = FourierAnalysisReader(self.write(log))
+        for df in (reader.get_pandas(), reader.get_distortion()):
+            self.assertTrue(df.columns.is_unique)
+            self.assertTrue((df["step_param"] == 7).all())
+            self.assertEqual(sorted(set(df["step"])), [1, 2])
+        self.assertTrue((reader.get_pandas()["phase_param"] == 8).all())
+
+
 class LTspice26Tests(unittest.TestCase):
     """The log of a real simulation of an RC filter (sine of 1 V and 1 kHz, 100 nF) with three steps."""
 
@@ -243,6 +256,63 @@ class NGSpiceLogTests(LogFileTest):
         np.testing.assert_allclose(df["delay"][[0, 2]], expected[[0, 2]], rtol=0.01)
         np.testing.assert_allclose(df["delay_to"] - df["delay_from"], df["delay"], rtol=1e-3)
         self.assertEqual(len(result.read().get_steps()), 3)
+
+    def sweep(self, netlist, samples):
+        path = self.write(netlist, "sweep.cir")
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            NGSpiceSweeper().add_sweep(path, pd.DataFrame(samples))
+        return NGSpiceRunner().run(path)
+
+    def test_results_after_failed_measurements(self):
+        netlist = """\
+            * RC filter
+            V1 in 0 SIN(0 1 1k)
+            R1 in out {r}
+            C1 out 0 100n
+            .tran 1u 10m
+            .meas tran bad FIND V(no_such_node) AT=1m
+            .meas tran late MAX V(out)
+            .meas tran unknown DERIV V(out) AT=99
+            .meas tran never TRIG V(out) VAL=5 RISE=1 TARG V(out) VAL=6 RISE=1
+            .meas tran no_value param='nothing+1'
+            .meas tran a_name_with_more_than_twenty_characters MIN V(out)
+            .meas tran after AVG V(out)
+            .end
+            """
+        df = self.sweep(netlist, {"r": [1e3, 2e3]}).read_measurements().get_pandas()
+        self.assertEqual(list(df["step"]), [1, 2])
+        self.assertTrue(df[["bad", "unknown", "never", "no_value"]].isna().all(axis=None))
+        np.testing.assert_allclose(df["late"], [0.862, 0.694], atol=1e-3)
+        np.testing.assert_allclose(df["a_name_with_more_than_twenty_characters"], [-0.847, -0.622], atol=1e-2)
+        self.assertTrue(df["after"].notna().all())
+
+    def test_names_used_twice(self):
+        netlist = """\
+            * RC filter
+            .param r=1k r_meas=100 step=1
+            V1 in 0 SIN(0 1 1k)
+            R1 in out {r+r_meas+step}
+            C1 out 0 100n
+            .tran 1u 10m
+            .meas tran r MAX V(out)
+            .meas tran step MIN V(out)
+            .meas tran r_at AVG V(out)
+            .end
+            """
+        samples = {"r": [1e3, 2e3], "r_meas": [100, 200], "step": [5, 6]}
+        reader = self.sweep(netlist, samples).read_measurements()
+        for limits in (False, True):
+            df = reader.get_pandas(limits=limits)
+            self.assertTrue(df.columns.is_unique)
+            self.assertEqual(list(df["step"]), [1, 2])
+            self.assertEqual(list(df["step_param"]), samples["step"])
+            self.assertEqual(list(df["r"]), samples["r"])
+            self.assertEqual(list(df["r_meas"]), samples["r_meas"])
+            self.assertTrue((df["r_meas2"] > 0).all() and (df["r_meas2"] < 1).all())
+            self.assertTrue((df["step_meas"] < 0).all())
+        self.assertTrue((df["r_at"] > 0).all())  # The time of the maximum
+        self.assertIn("r_at_meas", df)
 
     def test_fourier(self):
 
