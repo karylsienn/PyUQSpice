@@ -33,6 +33,21 @@ class InputDistributionTests(unittest.TestCase):
         self.assertAlmostEqual(self.marginal("beta", a=2, b=3, min=10, max=20).getMean()[0], 14)
 
 
+class ExpansionNameTests(unittest.TestCase):
+
+    def test_expansion_keeps_the_variable_names_and_mean(self):
+        ot.RandomGenerator.SetSeed(0)
+        architect = PCArchitect({"R": variable("uniform", min=1, max=3), "C": variable("normal", mu=5, sd=1)})
+        x = architect.experimental_designer.get_lhs_design_pandas(100)
+        outputs = pd.concat([pd.DataFrame({"time": t, "V": x.R * t, "I": x.C + x.R}) for t in (1.0, 2.0)])
+        metamodel = architect.compute_pc_expansion(x, outputs)[0].getMetaModel()
+        self.assertEqual(list(metamodel.getInputDescription()), ["R", "C"])
+        self.assertEqual(list(metamodel.getOutputDescription()), ["V", "I"])
+        mean = architect.get_mean()
+        self.assertEqual(list(mean.columns), ["V", "I"])
+        np.testing.assert_allclose(mean.to_numpy(), [[2, 7], [4, 7]], atol=1e-6)
+
+
 class PolynomialChaosTests(unittest.TestCase):
 
     def setUp(self):

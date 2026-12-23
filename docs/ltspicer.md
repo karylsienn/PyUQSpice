@@ -49,7 +49,22 @@ Names of variables ignore upper and lower case, so `V(out)` also finds the `v(ou
 In raw files of Xyce, `.op` is called `dc`, and `.noise` contains the results of the `.ac` analysis and no noise.
 A stepped `.ac` also stores the operating points, so choose it with `analysis="ac"`.
 
-Results of `.meas` and `.four` are in the log file and not in the raw file. They are not read yet.
+## Measurements and Fourier analysis
+
+Results of `.meas` and `.four` are in the log file and not in the raw file. Those of LTspice and NGSpice can be
+read, not yet those of Xyce and QSPICE:
+
+```python
+result.read_measurements().get_pandas()   # or MeasurementReader("filter.log"), one row for each step
+result.read_fourier().get_pandas()        # or FourierAnalysisReader("filter.log"), one row for each harmonic
+result.read_fourier().get_distortion()    # DC component and THD
+```
+
+Stepped parameters are added as columns. A failed measurement is NaN. Complex results of `.ac` are complex
+numbers, also if LTspice writes them in decibels.
+
+NGSpice skips `.meas` and `.four` when it writes a raw file. With `NGSpiceSweeper` it evaluates `.meas`, but
+`.four` only if it is run without a raw file: `ngspice -b -o filter.log filter.cir`.
 
 ## Sweeps with NGSpice
 
