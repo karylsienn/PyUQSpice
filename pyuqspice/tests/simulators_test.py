@@ -13,18 +13,23 @@ import pandas as pd
 from pyuqspice.ltspicer.pathfinder import LTPathFinder, find_executable
 from pyuqspice.ltspicer.rawfile import RawFileError, analysis_from_plotname
 from pyuqspice.ltspicer.readers import NetlistReader, RawReader
-from pyuqspice.ltspicer.runners import NGSpiceRunner, SimulationError, SpiceRunner, get_runner
+from pyuqspice.ltspicer.runners import RUNNERS, NGSpiceRunner, SimulationError, SpiceRunner, get_runner
 from pyuqspice.ltspicer.sweepers import NGSpiceSweeper, Sweeper
 
 TEST_FILES = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "test_files")
 NGSPICE_RAW = os.path.join(TEST_FILES, "NGSpice", "rc_all_analyses.raw")
 STEPPED_RAW = os.path.join(TEST_FILES, "Transient", "simple_resistor_stepped_copy.raw")
 
-try:
-    NGSpiceRunner()
-    HAS_NGSPICE = True
-except FileNotFoundError:
-    HAS_NGSPICE = False
+
+def is_installed(simulator):
+    """If the variable with the path is set, a missing simulator is an error and not a reason to skip."""
+    try:
+        get_runner(simulator)
+    except FileNotFoundError:
+        if os.environ.get(RUNNERS[simulator].env_variable):
+            raise
+        return False
+    return True
 
 
 def section(plotname, flags, names, npoints, title=True, command=None, kind="Binary", encoding="utf8"):
@@ -378,7 +383,122 @@ class SweeperTests(TemporaryFolderTest):
         self.assertEqual(NetlistReader.read(path), ["* title", "R1 a 0 {R}", ".end"])
 
 
-@unittest.skipUnless(HAS_NGSPICE, "NGSpice is not installed")
+class RealSimulator:
+    """Runs an RC filter in the simulator and compares the results with hand calculations."""
+
+    simulator = None
+    timeout = 120  # The first start of a simulator can be slow
+
+    NETLIST = """\
+        RC filter, a title without an asterisk
+        V1 in 0 DC 1 AC 1 SIN(0 1 1k)
+        R1 in out {r}
+        C1 out 0 100n
+        """
+    STEPS = ".param r=1k\n.step param r list 1k 2k 5k\n"
+
+    def simulate(self, commands, analysis, ascii=False, r="1k", name="My circuit.cir"):
+        netlist = textwrap.dedent(self.NETLIST).replace("{r}", r)
+        path = self.write(name, netlist + commands + "\n.end\n")
+        return get_runner(self.simulator).run(path, ascii=ascii, timeout=self.timeout).read(analysis)
+
+    def trace(self, reader, step=None):
+        """V(out). Xyce leaves out the V( )."""
+        names = {name.lower(): name for name in reader.get_pandas().columns}
+        return reader.get_trace(names.get("v(out)") or names["out"], step)
+
+    @staticmethod
+    def expected_ac(frequency, r):
+        return 1 / (1 + 2j * np.pi * frequency * r * 100e-9)
+
+    def test_ac(self):
+        for ascii in (False, True):
+            with self.subTest(ascii=ascii):
+                reader = self.simulate(".ac dec 5 10 1meg", "ac", ascii)
+                self.assertEqual(b"Values:" in open(reader.raw_path, "rb").read().replace(b"\0", b""), ascii)
+                x = reader.get_x()
+                self.assertGreater(len(x), 24)
+                np.testing.assert_allclose([x[0], x[-1]], [10, 1e6], rtol=1e-5)
+                np.testing.assert_allclose(self.trace(reader), self.expected_ac(x, 1e3), rtol=1e-4)
+
+    def test_transient(self):
+        tau, omega = 1e-4, 2 * np.pi * 1e3
+        for ascii in (False, True):
+            with self.subTest(ascii=ascii):
+                reader = self.simulate(".tran 10u 2m 0 10u", "transient", ascii)
+                t = reader.get_x()
+                self.assertTrue(np.all(np.diff(t) >= 0))
+                np.testing.assert_allclose([t[0], t[-1]], [0, 2e-3], atol=1e-9)
+                expected = (np.sin(omega * t) - omega * tau * (np.cos(omega * t) - np.exp(-t / tau))) \
+                    / (1 + (omega * tau) ** 2)
+                np.testing.assert_allclose(self.trace(reader), expected, atol=5e-3)
+
+    def test_dc(self):
+        for ascii in (False, True):
+            with self.subTest(ascii=ascii):
+                reader = self.simulate(".dc V1 -1 1 0.5", "dc", ascii)
+                np.testing.assert_allclose(reader.get_x(), [-1, -0.5, 0, 0.5, 1], atol=1e-9)
+                np.testing.assert_allclose(self.trace(reader), reader.get_x(), atol=1e-6)
+
+    def test_operating_point(self):
+        reader = self.simulate(".op", None)
+        np.testing.assert_allclose(self.trace(reader), [1], atol=1e-6)
+
+    def test_steps(self):
+        reader = self.simulate(self.STEPS + ".ac dec 5 10 1meg", "ac", r="{r}")
+        self.assertEqual(len(reader.get_steps()), 3)
+        for step, r in enumerate((1e3, 2e3, 5e3), start=1):
+            np.testing.assert_allclose(self.trace(reader, step), self.expected_ac(reader.get_x(step), r), rtol=1e-4)
+
+    def test_transient_steps(self):
+        reader = self.simulate(self.STEPS + ".tran 10u 2m 0 10u", "transient", r="{r}")
+        self.assertEqual(len(reader.get_steps()), 3)
+        for step in (1, 2, 3):
+            t = reader.get_x(step)
+            np.testing.assert_allclose([t[0], t[-1]], [0, 2e-3], atol=1e-9)
+
+    def test_error(self):
+        path = self.write("broken.cir", "* title\nV1 a 0 1\nX1 a 0 nothing\n.op\n.end\n")
+        with self.assertRaisesRegex(SimulationError, "(?i)nothing"):
+            get_runner(self.simulator).run(path, timeout=self.timeout)
+
+
+@unittest.skipUnless(is_installed("xyce"), "Xyce is not installed")
+class XyceTests(RealSimulator, TemporaryFolderTest):
+    simulator = "xyce"
+    STEPS = ".param r=1k\n.step r list 1k 2k 5k\n"
+
+
+@unittest.skipUnless(is_installed("qspice"), "QSPICE is not installed")
+class QSpiceTests(RealSimulator, TemporaryFolderTest):
+    simulator = "qspice"
+
+
+@unittest.skipUnless(is_installed("ltspice"), "LTspice is not installed")
+class LTSpiceTests(RealSimulator, TemporaryFolderTest):
+    simulator = "ltspice"
+
+    def test_sweep(self):
+        samples = pd.DataFrame({"r": [1e3, 2e3, 5e3]})
+        netlist = textwrap.dedent(self.NETLIST) + ".ac dec 5 10 1meg\n.backanno\n.end\n"
+        path = self.write("sweep.net", netlist)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            Sweeper().add_sweep(path, samples)
+        reader = get_runner("ltspice").run(path, timeout=self.timeout).read("ac")
+        self.assertEqual(len(reader.get_steps()), 3)
+        for step, r in enumerate(samples["r"], start=1):
+            np.testing.assert_allclose(reader.get_trace("V(out)", step),
+                                       self.expected_ac(reader.get_x(step), r), rtol=1e-4)
+
+
+@unittest.skipUnless(is_installed("ngspice"), "NGSpice is not installed")
+class NGSpiceRealTests(RealSimulator, TemporaryFolderTest):
+    simulator = "ngspice"
+    test_steps = test_transient_steps = None  # There is no .step, see test_sweep in NGSpiceTests
+
+
+@unittest.skipUnless(is_installed("ngspice"), "NGSpice is not installed")
 class NGSpiceTests(TemporaryFolderTest):
 
     NETLIST = """\

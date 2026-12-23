@@ -33,6 +33,60 @@ jobs:
     - name: Run the tests
       run: python -m pytest
 
+  simulators:
+    name: Real simulators on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        # LTspice and QSPICE are not here: they need somebody to accept their licenses. Their tests run
+        # on computers where they are installed.
+        - os: ubuntu-latest
+          packages: ngspice xyce=7.4 suitesparse=5
+          channels: -c conda-forge -c vlsida-eda
+          ngspice: bin/ngspice
+          xyce: bin/Xyce
+        - os: windows-latest
+          packages: ngspice
+          channels: -c conda-forge
+          ngspice: Library/bin/ngspice_con.exe
+        - os: macos-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      with:
+        python-version: "3.13"
+    - name: Install the package
+      run: python -m pip install -e ".[dev]"
+    # The variables with the paths make the tests fail, instead of skip, if a simulator is missing
+    - name: Install simulators with conda
+      if: runner.os != 'macOS'
+      env:
+        PACKAGES: ${{ matrix.packages }}
+        CHANNELS: ${{ matrix.channels }}
+        NGSPICE: ${{ matrix.ngspice }}
+        XYCE: ${{ matrix.xyce }}
+      run: |
+        folder="${RUNNER_TEMP//\\//}/simulators"
+        conda=$(command -v conda || echo "${CONDA//\\//}/bin/conda")
+        [ -e "$conda" ] || conda="${CONDA//\\//}/Scripts/conda.exe"
+        "$conda" create -y -q -p "$folder" --override-channels $CHANNELS $PACKAGES
+        echo "NGSPICE_PATH=$folder/$NGSPICE" >> "$GITHUB_ENV"
+        [ -z "$XYCE" ] || echo "XYCE_PATH=$folder/$XYCE" >> "$GITHUB_ENV"
+    - name: Install NGSpice with Homebrew
+      if: runner.os == 'macOS'
+      run: |
+        brew install ngspice
+        echo "NGSPICE_PATH=$(brew --prefix)/bin/ngspice" >> "$GITHUB_ENV"
+    - name: Run the simulators
+      run: python -m pytest -rs pyuqspice/tests/simulators_test.py
+
   basic-install:
     name: Built package without OpenTURNS
     runs-on: ubuntu-latest
