@@ -287,6 +287,19 @@ class NGSpiceLogTests(LogFileTest):
         np.testing.assert_allclose(df["a_name_with_more_than_twenty_characters"], [-0.847, -0.622], atol=1e-2)
         self.assertTrue(df["after"].notna().all())
 
+    def test_printed_values_are_not_measurements(self):
+        # Names of 1, 19 (the equals sign is at the same position as for a measurement) and 21 characters
+        names = ["a", "b" * 19, "c" * 21]
+        for number in ("123", "-123"):
+            lines = [f".meas tran {name} MAX V(out)" for name in names] + [".control", "run"]
+            for name in names + ["d", "e" * 19, "f" * 21]:
+                lines += [f"let {name}={number}", f"print {name}"]
+            netlist = "\n".join(["* RC filter", "V1 in 0 SIN(0 1 1k)", "R1 in out 1k", "C1 out 0 100n", ".tran 1u 10m",
+                                 *lines, "write print.raw", "quit", ".endc", ".end", ""])
+            df = NGSpiceRunner().run(self.write(netlist, "print.cir")).read_measurements().get_pandas()
+            self.assertEqual(list(df.columns), ["step", *names])
+            np.testing.assert_allclose(df[names], 0.862, atol=1e-3)
+
     def test_names_used_twice(self):
         netlist = """\
             * RC filter

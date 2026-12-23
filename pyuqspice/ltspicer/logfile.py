@@ -35,9 +35,9 @@ _LTSPICE_FAILED = re.compile(r"^Measurement:? \"?(?P<name>\w+)\"? FAIL", re.IGNO
 _LTSPICE_TABLE = re.compile(r'^Measurement:\s*(?P<name>\w+)\s*$', re.IGNORECASE)
 
 # vmax                =  4.769877e-01 at=  1.297318e-03
-# The name is filled up to 20 characters, unlike in the output of the command `print`.
+# At least two spaces follow the equals sign. The command `print` writes one: `vmax = 4.769877e-01`
 _NGSPICE_LINE = re.compile(
-    rf'^(?=\w+ *(?<=.{{20}})=)(?P<name>\w+) *=\s+(?P<value>failed|{_NUMBER})'
+    rf'^(?P<name>\w+) *= {{2,}}(?P<value>failed|{_NUMBER})'
     rf'(?P<limits>(?:\s+(?:at|with|from|to|targ|trig)=\s*{_NUMBER})*)\s*$', re.IGNORECASE)
 _NGSPICE_FAILED = re.compile(r'^\s*\.meas(?:ure)?\s+\w+\s+(?P<name>\w+)\b.*failed!', re.IGNORECASE)
 
