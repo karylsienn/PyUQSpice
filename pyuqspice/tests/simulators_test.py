@@ -519,6 +519,15 @@ class NGSpiceTests(TemporaryFolderTest):
         self.assertIn(b"Values:", open(text.raw_path, "rb").read())
         np.testing.assert_allclose(text.get_numpy(), binary, rtol=1e-12)
 
+    def test_format_wins_over_settings_of_the_user(self):
+        # NGSpice for Windows is delivered with settings that choose text files
+        self.write(".spiceinit", "* my settings\nset filetype=ascii\n")
+        path = self.write("test.cir", self.NETLIST.replace("{cload}", "1n"))
+        for ascii in (False, True):
+            result = NGSpiceRunner().run(path, ascii=ascii)
+            with open(result.raw_path, "rb") as raw:
+                self.assertEqual(b"Values:" in raw.read(), ascii)
+
     def test_failed_simulation(self):
         path = self.write("test.cir", "* title\nX1 a 0 nothing\n.op\n.end\n")
         with self.assertRaisesRegex(SimulationError, "unknown subckt"):

@@ -8,10 +8,12 @@ All runners work the same way:
 """
 from __future__ import annotations
 
+import contextlib
 import os
 import subprocess
 import sys
-from typing import Dict, List, NamedTuple, Optional, Type
+import tempfile
+from typing import Dict, Iterator, List, NamedTuple, Optional, Type
 
 from .pathfinder import LTPathFinder, find_executable
 from .readers import RawReader
@@ -54,8 +56,10 @@ class SpiceRunner:
         """The command, to be run in the folder of the simulated file."""
         raise NotImplementedError
 
-    def _environment(self, ascii: bool) -> Optional[Dict[str, str]]:
-        return None
+    @contextlib.contextmanager
+    def _environment(self, folder: str, ascii: bool) -> Iterator[Optional[Dict[str, str]]]:
+        """Environment variables for a simulation in `folder`, None for those of this process."""
+        yield None
 
     def run(self, file_to_run, ascii=False, timeout=20) -> SimulationResult:
         """
@@ -91,9 +95,9 @@ class SpiceRunner:
         for path in (raw_path, log_path):
             if os.path.exists(path):
                 os.remove(path)
-        process = subprocess.run(self._command(file, raw, log, ascii), cwd=folder,
-                                 env=self._environment(ascii), timeout=timeout,
-                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        with self._environment(folder, ascii) as env:
+            process = subprocess.run(self._command(file, raw, log, ascii), cwd=folder, env=env, timeout=timeout,
+                                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         if process.returncode != 0:
             reason = f"finished with the error code {process.returncode}"
         elif not os.path.exists(raw_path):
@@ -168,8 +172,27 @@ class NGSpiceRunner(SpiceRunner):
         dialect = ['-D', f'ngbehavior={self._compatibility}'] if self._compatibility else []
         return [self._path, *dialect, '-b', '-r', raw, '-o', log, file]
 
-    def _environment(self, ascii):
-        return {**os.environ, 'SPICE_ASCIIRAWFILE': '1' if ascii else '0'}
+    @contextlib.contextmanager
+    def _environment(self, folder, ascii):
+        # The settings delivered with NGSpice for Windows choose text files. Only the user's settings
+        # file is read after them, so NGSpice gets a copy of it with one more line.
+        with tempfile.TemporaryDirectory() as settings_folder:
+            with open(os.path.join(settings_folder, '.spiceinit'), 'wb') as file:
+                file.write(self._user_settings(folder))
+                file.write(b'\nset filetype=' + (b'ascii' if ascii else b'binary') + b'\n')
+            yield {**os.environ, 'SPICE_USERINIT_DIR': settings_folder}
+
+    @staticmethod
+    def _user_settings(folder) -> bytes:
+        """Contents of the user's settings file, searched for in the same order as NGSpice does."""
+        variables = [os.environ.get(name) for name in ('SPICE_USERINIT_DIR', 'HOME', 'USERPROFILE')]
+        for place in (variables[0], folder, *variables[1:]):
+            for name in ('.spiceinit', 'spice.rc') if place else ():
+                path = os.path.join(folder, place, name)
+                if os.path.isfile(path):
+                    with open(path, 'rb') as file:
+                        return file.read()
+        return b'* No settings of the user'
 
 
 class XyceRunner(SpiceRunner):
