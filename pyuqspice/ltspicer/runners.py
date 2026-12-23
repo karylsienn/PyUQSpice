@@ -52,8 +52,8 @@ class SpiceRunner:
     def _find(cls, path) -> str:
         raise NotImplementedError
 
-    def _command(self, file: str, raw: str, log: str, ascii: bool) -> List[str]:
-        """The command, to be run in the folder of the simulated file."""
+    def _command(self, folder: str, file: str, raw: str, log: str, ascii: bool) -> List[str]:
+        """The command, to be run in `folder`, which contains the simulated file."""
         raise NotImplementedError
 
     @contextlib.contextmanager
@@ -96,7 +96,7 @@ class SpiceRunner:
             if os.path.exists(path):
                 os.remove(path)
         with self._environment(folder, ascii) as env:
-            process = subprocess.run(self._command(file, raw, log, ascii), cwd=folder, env=env, timeout=timeout,
+            process = subprocess.run(self._command(folder, file, raw, log, ascii), cwd=folder, env=env, timeout=timeout,
                                      stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         if process.returncode != 0:
             reason = f"finished with the error code {process.returncode}"
@@ -133,7 +133,9 @@ class LTSpiceRunner(SpiceRunner):
     def _find(cls, path):
         return LTPathFinder.find_exe_ltspice_path(path)
 
-    def _command(self, file, raw, log, ascii):
+    def _command(self, folder, file, raw, log, ascii):
+        if sys.platform == 'darwin':
+            file = os.path.join(folder, file)  # LTspice for macOS does not look in the current folder
         return LTPathFinder.launch_command(self._path) + (['-ascii'] if ascii else []) + ['-b', file]
 
 
@@ -168,7 +170,7 @@ class NGSpiceRunner(SpiceRunner):
                                 r'C:\Program Files\ngspice\bin\ngspice_con.exe',
                                 '/opt/homebrew/bin/ngspice', '/usr/local/bin/ngspice'))
 
-    def _command(self, file, raw, log, ascii):
+    def _command(self, folder, file, raw, log, ascii):
         dialect = ['-D', f'ngbehavior={self._compatibility}'] if self._compatibility else []
         return [self._path, *dialect, '-b', '-r', raw, '-o', log, file]
 
@@ -208,7 +210,7 @@ class XyceRunner(SpiceRunner):
                                (r'C:\Program Files\Xyce*\bin\Xyce.exe',
                                 '/usr/local/Xyce*/bin/Xyce', '/usr/local/bin/Xyce'))
 
-    def _command(self, file, raw, log, ascii):
+    def _command(self, folder, file, raw, log, ascii):
         return [self._path, '-l', log, '-r', raw] + (['-a'] if ascii else []) + [file]
 
 
@@ -229,7 +231,7 @@ class QSpiceRunner(SpiceRunner):
         return find_executable(cls.name, path, cls.env_variable, ('QSPICE64',),
                                [os.path.join(folder, 'QSPICE64.exe') for folder in folders + ['~/QSPICE']])
 
-    def _command(self, file, raw, log, ascii):
+    def _command(self, folder, file, raw, log, ascii):
         launcher = [] if sys.platform == 'win32' else ['wine']
         return launcher + [self._path] + (['-ASCII'] if ascii else []) + ['-o', log, '-r', raw, file]
 

@@ -315,7 +315,7 @@ class RunnerTests(TemporaryFolderTest):
             os.chmod(path, 0o644)  # Wine does not need the permission to execute it
         self.assertEqual(LTPathFinder.find_exe_ltspice_path(), path)
         runner = get_runner("ltspice")
-        self.assertEqual(runner._command("a b.net", "a b.raw", "a b.log", False), ["wine", path, "-b", "a b.net"])
+        self.assertEqual(runner._command("folder", "a b.net", "a b.raw", "a b.log", False), ["wine", path, "-b", "a b.net"])
 
     def test_old_raw_file_is_not_a_result(self):
         class DoesNothing(SpiceRunner):
@@ -325,7 +325,7 @@ class RunnerTests(TemporaryFolderTest):
             def _find(cls, path):
                 return sys.executable
 
-            def _command(self, file, raw, log, ascii):
+            def _command(self, folder, file, raw, log, ascii):
                 return [self._path, "-c", "print('hello')"]
 
         netlist = self.write("test.cir", "* title\n")
