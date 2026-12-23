@@ -6,43 +6,29 @@ The `ltspicer` library provides an interface to LTSpice. This means it is possib
 The library `pystatemc` is an interface for creating a Polynomial Chaos analysis, including sensitivity analysis. This library is for further development.
 
 
-### Installation Options
+## Installation
 
-## Option 1: Install Complete PyUQSpice Package
+PyUQSpice is not on PyPI yet. Install it from a clone of this repository:
 
 ```bash
-# Navigate to the repository root
+git clone https://github.com/karylsienn/PyUQSpice
 cd PyUQSpice
 
-# Install in development mode (recommended for development)
-pip install -e .
-
-# Or install normally
+# The SPICE part only (ltspicer)
 pip install .
+
+# With the uncertainty analyses (pystatemc), which need OpenTURNS
+pip install ".[uq]"
 ```
 
-## Option 2: Install LTSpicer as Standalone Library
+For development, install it in editable mode and run the tests from the repository root:
 
 ```bash
-# Navigate to the repository root
-cd PyUQSpice
-
-# Install ltspicer as standalone package
-pip install -e . --config-settings editable_mode=compat
-
-# Then you can import it as:
-# from pyuqspice.ltspicer import readers, runners, pathfinder, sweepers
+pip install -e ".[uq,dev]"
+pytest
 ```
 
-## Option 3: Create Standalone LTSpicer Package
-
-If you want to extract just the ltspicer functionality:
-
-```bash
-# Use the provided setup_ltspicer.py script
-python setup_ltspicer.py sdist bdist_wheel
-pip install dist/ltspicer-0.0.1-py3-none-any.whl
-```
+LTspice is not included. Install it separately to run simulations; reading existing `.raw` files does not need it.
 
 ## Usage Examples
 
@@ -73,31 +59,8 @@ runner = runners.LTSpiceRunner()
 
 ## Dependencies
 
-The following dependencies are required and will be installed automatically:
-- pandas >= 1.4.3
-- numpy >= 1.20.0  
-- openturns >= 1.19
-- setuptools >= 65.5.1
+PyUQSpice needs Python 3.11 or later. These are installed automatically:
 
-## Testing
-
-Run the test suite to verify installation:
-```bash
-python -m pytest pyuqspice/tests/ -v
-```
-
-All tests should pass (49 passed, 1 skipped as of last run).
-
-## Development Setup
-
-For development work:
-```bash
-# Install with development dependencies
-pip install -e ".[dev]"
-
-# Run tests
-pytest pyuqspice/tests/
-
-# Run with coverage
-pytest pyuqspice/tests/ --cov=pyuqspice
-```
+- numpy
+- pandas
+- openturns, only with the `uq` extra
