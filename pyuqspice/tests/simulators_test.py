@@ -1,0 +1,363 @@
+import os
+import shutil
+import sys
+import tempfile
+import textwrap
+import unittest
+import warnings
+
+import numpy as np
+import pandas as pd
+
+from pyuqspice.ltspicer.pathfinder import LTPathFinder, find_executable
+from pyuqspice.ltspicer.rawfile import RawFileError, analysis_from_plotname
+from pyuqspice.ltspicer.readers import NetlistReader, RawReader
+from pyuqspice.ltspicer.runners import NGSpiceRunner, SimulationError, SpiceRunner, get_runner
+from pyuqspice.ltspicer.sweepers import NGSpiceSweeper, Sweeper
+
+TEST_FILES = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "test_files")
+NGSPICE_RAW = os.path.join(TEST_FILES, "NGSpice", "rc_all_analyses.raw")
+STEPPED_RAW = os.path.join(TEST_FILES, "Transient", "simple_resistor_stepped_copy.raw")
+
+try:
+    NGSpiceRunner()
+    HAS_NGSPICE = True
+except FileNotFoundError:
+    HAS_NGSPICE = False
+
+
+def section(plotname, flags, names, npoints, title=True, command=None, kind="Binary", encoding="utf8"):
+    """Header of a raw file, up to the data."""
+    lines = ["Title: * test", "Date: Wed Dec 23 12:05:26  2026"] if title else []
+    lines += [f"Plotname: {plotname}", f"Flags: {flags}", f"No. Variables: {len(names)}", f"No. Points: {npoints}   "]
+    lines += [f"Command: {command}"] if command else []
+    lines += ["Variables:"] + [f"\t{i}\t{name}\t{kind_}" for i, (name, kind_) in enumerate(names)] + [f"{kind}:", ""]
+    return "\n".join(lines).encode(encoding)
+
+
+TIME = [("time", "time"), ("V(a)", "voltage"), ("V(b)", "voltage")]
+FREQUENCY = [("frequency", "frequency"), ("V(a)", "voltage"), ("V(b)", "voltage")]
+
+
+class TemporaryFolderTest(unittest.TestCase):
+
+    def setUp(self):
+        self.folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.folder)
+
+    def write(self, name, content):
+        path = os.path.join(self.folder, name)
+        with open(path, "wb") as file:
+            file.write(content if isinstance(content, bytes) else textwrap.dedent(content).encode())
+        return path
+
+
+class LayoutTests(TemporaryFolderTest):
+    """Files of each simulator, written here byte by byte."""
+
+    def setUp(self):
+        super().setUp()
+        self.x = np.array([0, 1e-3, 3e-3, 7e-3])
+        self.data = np.arange(8).reshape(4, 2) + 0.5
+
+    def rows(self, xtype, datatype, x=None, data=None):
+        rows = np.empty(4, dtype=[("x", xtype), ("d", datatype, (2,))])
+        rows["x"] = self.x if x is None else x
+        rows["d"] = self.data if data is None else data
+        return rows.tobytes()
+
+    def check(self, content, data=None, **kwargs):
+        reader = RawReader(self.write("test.raw", content), **kwargs)
+        np.testing.assert_allclose(reader.get_x(), self.x)
+        np.testing.assert_allclose(reader._data, self.data if data is None else data)
+        return reader
+
+    def test_ltspice_single_precision(self):
+        header = section("Transient Analysis", "real forward", TIME, 4, command="LTspice", encoding="utf-16 le")
+        reader = self.check(header + self.rows("<f8", "<f4"))
+        self.assertEqual(reader.get_trace("V(a)").dtype, np.dtype("<f4"))
+
+    def test_ltspice_double_precision(self):
+        for flags in ("real forward double", "real forward"):  # Has to work even without the flag
+            header = section("Transient Analysis", flags, TIME, 4, command="LTspice", encoding="utf-16 le")
+            self.check(header + self.rows("<f8", "<f8"))
+
+    def test_ltspice_compressed_points_have_negative_time(self):
+        header = section("Transient Analysis", "real forward", TIME, 4, command="LTspice")
+        self.check(header + self.rows("<f8", "<f4", x=self.x * [1, -1, 1, -1]))
+
+    def test_ltspice_fast_access(self):
+        header = section("Transient Analysis", "real forward FastAccess", TIME, 4, command="LTspice")
+        content = self.x.astype("<f8").tobytes() + self.data.astype("<f4").tobytes("F")
+        self.check(header + content)
+
+    def test_unknown_simulator_with_single_precision(self):
+        self.check(section("Transient Analysis", "real", TIME, 4) + self.rows("<f8", "<f4"))
+
+    def test_qspice_has_real_frequency(self):
+        header = section("AC Analysis", "complex", FREQUENCY, 4, command="QSPICE80")
+        self.check(header + self.rows("<f8", "<c16", data=self.data * 1j), data=self.data * 1j)
+
+    def test_ngspice_garbage_in_imaginary_frequency(self):
+        header = section("AC Analysis", "complex", FREQUENCY, 4)
+        self.check(header + self.rows("<c16", "<c16", x=self.x + 1e300j))
+
+    def test_xyce_steps(self):
+        # Title and date only once, the parameters in the plot name, and text after the data
+        content = b""
+        for step in range(3):
+            name = f"Step Analysis: Step {step + 1} of 3 params:  name = R1 value = {step}  Transient Analysis"
+            content += section(name, "real", TIME, 4, title=step == 0) + self.rows("<f8", "<f8", data=self.data + step)
+        reader = RawReader(self.write("test.raw", content + b"End of Xyce(TM) Simulation\n"))
+        self.assertEqual(reader.analyses, ["transient"])
+        self.assertEqual(reader.get_steps(), {f"step{i + 1}": {"start": 4 * i, "n": 4} for i in range(3)})
+        np.testing.assert_allclose(reader.get_trace("V(b)", step=3), self.data[:, 1] + 2)
+        self.assertEqual(reader.header["No. Points"], 12)
+
+    def test_ascii(self):
+        for newline in ("\n", "\r\n"):
+            rows = "".join(f"{i}\t\t{x!r}\n\t{a!r}\n\t{b!r}\n\n" for i, (x, (a, b))
+                           in enumerate(zip(self.x.tolist(), self.data.tolist())))
+            content = section("Transient Analysis", "real", TIME, 4, kind="Values") + rows.encode()
+            self.check(content.replace(b"\n", newline.encode()))
+
+    def test_ascii_complex(self):
+        for frequency in ("{}, 0.0", "{}"):  # QSPICE writes a real frequency
+            rows = "".join(f"{i}\t\t{frequency.format(x)}\n\t{a},{b}\n\t{b},{a}\n" for i, (x, (a, b))
+                           in enumerate(zip(self.x.tolist(), self.data.tolist())))
+            content = section("AC Analysis", "complex", FREQUENCY, 4, kind="Values") + rows.encode()
+            a, b = self.data.T
+            self.check(content + b"End of Xyce(TM) Simulation\n", data=np.column_stack((a + 1j * b, b + 1j * a)))
+
+    def test_incomplete_file(self):
+        header = section("Transient Analysis", "real forward", TIME, 9, command="LTspice")
+        with self.assertWarnsRegex(UserWarning, "incomplete"):
+            self.check(header + self.rows("<f8", "<f4") + b"\1\2\3")
+
+    def test_not_a_raw_file(self):
+        with self.assertRaises(RawFileError):
+            RawReader(self.write("test.raw", "Some text"))
+        with self.assertRaises(RawFileError):
+            RawReader(self.write("test.raw", "Title: only\nPlotname: a header\n"))
+
+    def test_nested_and_downward_dc_sweeps(self):
+        names = [("v-sweep", "voltage"), ("V(a)", "voltage"), ("V(b)", "voltage")]
+        header = section("DC transfer characteristic", "real", names, 4)
+        reader = RawReader(self.write("test.raw", header + self.rows("<f8", "<f8", x=[1, -1, 1, -1])))
+        self.assertEqual(len(reader.get_steps()), 2)
+        np.testing.assert_array_equal(reader.get_x(), [1, -1, 1, -1])  # The sign must be kept
+        self.assertEqual(list(reader.get_pandas().columns), ["v-sweep", "step", "V(a)", "V(b)"])
+
+    def test_memmap(self):
+        header = section("Transient Analysis", "real", TIME, 4)
+        reader = self.check(header + self.rows("<f8", "<f8"), memmap=True)
+        del reader  # Windows cannot remove a mapped file
+
+
+class SelectionTests(unittest.TestCase):
+
+    def setUp(self):
+        self.reader = RawReader(STEPPED_RAW)
+
+    def test_trace_is_a_read_only_view(self):
+        trace = self.reader.get_trace("I(R1)")
+        self.assertTrue(np.shares_memory(trace, self.reader._data))
+        with self.assertRaises(ValueError):
+            trace[0] = 1
+
+    def test_data_follow_the_order_of_columns(self):
+        names = ["I(V1)", "V(n001)", "I(R1)"]
+        expected = [self.reader.get_trace(name) for name in names]
+        for interpolated in (False, True):  # The traces are constant, so it does not change them
+            df = self.reader.get_pandas(columns=names, interpolated=interpolated)
+            self.assertEqual(list(df.columns), ["time", "step"] + names)
+            np.testing.assert_allclose(df[names].to_numpy().T, expected, rtol=1e-6)
+
+    def test_interpolation_of_the_last_column(self):
+        df = self.reader.get_pandas(columns="I(V1)", interpolated=True, n=3)
+        self.assertEqual(df.shape, (9, 3))
+
+    def test_names_ignore_case_and_keep_the_requested_spelling(self):
+        df = self.reader.get_pandas(columns=("v(N001)",), steps=2)
+        self.assertEqual(list(df.columns), ["time", "step", "v(N001)"])
+        self.assertEqual(set(df["step"]), {2})
+
+    def test_unknown_column_before_a_known_one(self):
+        with self.assertWarnsRegex(UserWarning, "nothing"):
+            df = self.reader.get_pandas(columns=["nothing", "I(R1)"])
+        self.assertEqual(list(df.columns), ["time", "step", "I(R1)"])
+
+    def test_operating_point_of_ltspice(self):
+        reader = RawReader(os.path.join(TEST_FILES, "Transient", "simple_resistor_ver2.op.raw"))
+        self.assertEqual(reader.get_analysis_type(), "op")
+        df = reader.get_pandas()
+        self.assertEqual(list(df.columns), ["step", "V(n001)", "I(R1)", "I(V1)"])
+        np.testing.assert_allclose(df.to_numpy(), [[1, 4, 4, -4]])
+        np.testing.assert_allclose(reader.get_numpy(), df.to_numpy())
+
+
+class NGSpiceFileTests(unittest.TestCase):
+    """A real file with all analyses. The expected values are calculated by hand."""
+
+    def read(self, analysis):
+        return RawReader(NGSPICE_RAW, analysis=analysis)
+
+    def test_list_of_analyses(self):
+        with self.assertWarnsRegex(UserWarning, "several analyses"):
+            reader = RawReader(NGSPICE_RAW)
+        self.assertEqual(set(reader.analyses), {"ac", "dc", "op", "transient", "pz", "tf", "noise",
+                                                "integrated noise", "sens"})
+        self.assertEqual(reader.select("op").get_analysis_type(), "op")
+        with self.assertRaises(ValueError):
+            reader.select("sp")
+
+    def test_op(self):
+        self.assertAlmostEqual(self.read("op").get_trace("V(out)")[0], 0.5, places=6)
+
+    def test_dc(self):
+        reader = self.read("dc")
+        np.testing.assert_allclose(reader.get_x(), [1, 0.5, 0, -0.5, -1], atol=1e-12)
+        np.testing.assert_allclose(reader.get_trace("v(out)"), reader.get_x() / 2, atol=1e-9)
+
+    def test_ac(self):
+        reader = self.read("ac")
+        expected = 0.5 / (1 + 2j * np.pi * reader.get_x() * 500 * 100e-9)
+        np.testing.assert_allclose(reader.get_trace("v(out)"), expected, rtol=1e-6)
+
+    def test_noise(self):
+        # Thermal noise of 500 Ohm, sqrt(4kTR), at low frequency
+        noise = self.read("noise").get_trace("onoise_spectrum")[0]
+        self.assertAlmostEqual(noise * 1e9, np.sqrt(4 * 1.380649e-23 * 300.15 * 500) * 1e9, places=3)
+        self.assertEqual(len(self.read("integrated noise").get_pandas()), 1)
+
+    def test_transfer_function(self):
+        self.assertAlmostEqual(self.read("tf").get_trace("v(transfer_function)")[0], 0.5, places=6)
+
+    def test_pole(self):
+        self.assertAlmostEqual(self.read("pz").get_pandas()["v(pole(1))"][0].real / -2e4, 1, places=6)
+
+    def test_sensitivity(self):
+        # d(R2 / (R1 + R2)) / dR1
+        self.assertAlmostEqual(self.read("sens").get_trace("v(r1)")[0] / -2.5e-4, 1, places=5)
+
+    def test_plot_names(self):
+        for plotname, analysis in {
+            "Noise Spectral Density - (V/Hz½ or A/Hz½)": "noise",
+            "Transfer Function": "tf",
+            "Step Analysis: Step 1 of 2 params:  name = R value = 1  AC Analysis": "ac",
+            "DISTORTION - 3rd harmonic": "disto3",
+            "Frequency Response Analysis": "fra",
+            "SP Analysis": "sp",
+            "Spectrum": "fft",
+            "Something New": "something new",
+        }.items():
+            self.assertEqual(analysis_from_plotname(plotname), analysis)
+
+
+class RunnerTests(TemporaryFolderTest):
+
+    def test_path_finder(self):
+        self.assertEqual(find_executable("Python", sys.executable), os.path.abspath(sys.executable))
+        with self.assertRaisesRegex(FileNotFoundError, "SOME_VARIABLE"):
+            find_executable("Nothing", env_variable="SOME_VARIABLE", commands=("no-such-command",))
+        with self.assertRaises(ValueError):
+            get_runner("nothing")
+
+    @unittest.skipUnless(sys.platform == "linux", "Paths of wine")
+    def test_ltspice_in_wine(self):
+        self.addCleanup(os.environ.update, {"HOME": os.environ.get("HOME", "")})
+        os.environ["HOME"] = self.folder
+        path = os.path.join(self.folder, ".wine", "drive_c", "Program Files", "LTC", "LTspiceXVII", "XVIIx64.exe")
+        os.makedirs(os.path.dirname(path))
+        with open(path, "w"):
+            os.chmod(path, 0o755)
+        self.assertEqual(LTPathFinder.find_exe_ltspice_path(), path)
+        runner = get_runner("ltspice")
+        self.assertEqual(runner._command("a b.net", "a b.raw", "a b.log", False), ["wine", path, "-b", "a b.net"])
+
+    def test_old_raw_file_is_not_a_result(self):
+        class DoesNothing(SpiceRunner):
+            name = "Nothing"
+
+            @classmethod
+            def _find(cls, path):
+                return sys.executable
+
+            def _command(self, file, raw, log, ascii):
+                return [self._path, "-c", "print('hello')"]
+
+        netlist = self.write("test.cir", "* title\n")
+        self.write("test.raw", "old")
+        with self.assertRaisesRegex(SimulationError, "did not create test.raw\\.\nhello"):
+            DoesNothing().run(netlist)
+
+
+class SweeperTests(TemporaryFolderTest):
+
+    def test_sweep_of_a_netlist_without_backanno(self):
+        path = self.write("test.net", "* title\nR1 a 0 {R}\n.end\n")
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            sweeper = Sweeper()
+            sweeper.add_sweep(path, pd.DataFrame({"R": [10, 20]}))
+            self.assertEqual(NetlistReader.read(path)[3:5],
+                             [".step param Rx list 1 2", ".param R table(Rx, 1,10,2,20)"])
+            sweeper.clean(path)
+        self.assertEqual(NetlistReader.read(path), ["* title", "R1 a 0 {R}", ".end"])
+
+
+@unittest.skipUnless(HAS_NGSPICE, "NGSpice is not installed")
+class NGSpiceTests(TemporaryFolderTest):
+
+    NETLIST = """\
+        RC filter, a title without an asterisk
+        .param r=1k
+        V1 in 0 AC 1 DC 1
+        R1 in out {r}
+        C1 out 0 {cload}
+        .ac dec 5 10 1meg
+        .op
+        .end
+        """
+
+    def test_run(self):
+        path = self.write("My circuit.cir", self.NETLIST.replace("{cload}", "1n"))
+        binary = NGSpiceRunner().run(path).read("ac").get_numpy()
+        text = NGSpiceRunner().run(path, ascii=True).read("ac")
+        self.assertIn(b"Values:", open(text.raw_path, "rb").read())
+        np.testing.assert_allclose(text.get_numpy(), binary, rtol=1e-12)
+
+    def test_failed_simulation(self):
+        path = self.write("test.cir", "* title\nX1 a 0 nothing\n.op\n.end\n")
+        with self.assertRaisesRegex(SimulationError, "unknown subckt"):
+            NGSpiceRunner().run(path)
+
+    def test_sweep(self):
+        samples = pd.DataFrame({"r": [1e3, 2e3, 5e3], "cload": [1e-9, 3e-9, 2e-9]})
+        path = self.write("sweep.cir", self.NETLIST)
+        original = NetlistReader.read(path)
+        sweeper = NGSpiceSweeper()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            sweeper.add_sweep(path, samples)
+            for _ in range(2):  # The second run must not add to the results of the first one
+                reader = NGSpiceRunner().run(path).read("ac")
+                self.assertEqual(len(reader.get_steps()), 3)
+            self.assertEqual(len(reader.select("op").get_pandas()), 3)
+            sweeper.clean(path)
+        self.assertEqual(NetlistReader.read(path), original)
+        for step, sample in enumerate(samples.itertuples(index=False), start=1):
+            expected = 1 / (1 + 2j * np.pi * reader.get_x(step) * sample.r * sample.cload)
+            np.testing.assert_allclose(reader.get_trace("V(out)", step), expected, rtol=1e-6)
+
+    def test_failed_sample_stops_the_sweep(self):
+        path = self.write("sweep.cir", "* title\nV1 a 0 1\nV2 a 0 {v}\n.op\n.end\n")
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            NGSpiceSweeper().add_sweep(path, pd.DataFrame({"v": [2, 3]}))
+        with self.assertRaisesRegex(SimulationError, "sample 1 failed"):
+            NGSpiceRunner().run(path)
+
+
+if __name__ == "__main__":
+    unittest.main()

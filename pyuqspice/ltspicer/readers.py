@@ -1,18 +1,15 @@
 from __future__ import annotations
 
 import argparse
-import mmap
 import os
 import re
 import warnings
-from datetime import datetime
 from typing import List, Tuple
 
 import numpy as np
 import pandas as pd
 
-ENC_UTF16LE = 'utf-16 le'
-ENC_UTF8 = 'utf8'
+from .rawfile import ENC_UTF8, ENC_UTF16LE, analysis_from_plotname, read_plots
 
 
 def complex_to_re_im(column: pd.Series) -> pd.DataFrame:
@@ -92,19 +89,10 @@ class NetlistReader(InputReader):
 
     @staticmethod
     def guess_encoding(netlist_path: str) -> str:
+        # The first line is a title and can be anything. LTspice starts it with an asterisk.
         with open(netlist_path, 'rb') as netlist:
-            # Guess the encoding
             first_bytes = netlist.read(2)
-            if first_bytes.decode(ENC_UTF16LE) == '*':
-                encoding = ENC_UTF16LE
-            elif first_bytes.decode(ENC_UTF8)[0] == '*':
-                encoding = ENC_UTF8
-            else:
-                raise UnicodeDecodeError(
-                    f"Unknown encoding. "
-                    f"Make sure the files are either in {ENC_UTF16LE} or {ENC_UTF8}")
-        netlist.close()
-        return encoding
+        return ENC_UTF16LE if first_bytes[1:] == b'\0' else ENC_UTF8
 
 
 class CircuitReader(InputReader):
@@ -151,46 +139,97 @@ class LTSpiceReader:
 
 
 class RawReader(LTSpiceReader):
-    """RawReader parses the raw LTSpice file given in 'raw_path'.
+    """RawReader parses the raw file given in 'raw_path'.
 
-    It implements three methods for returning the data:
+    Files written by LTspice, NGSpice, Xyce and QSPICE are supported, in binary and in ASCII
+    form. The simulator does not have to be specified.
+
+    Methods returning a copy of the data, as `pandas.DataFrame` or `numpy.array`:
         * get_pandas
         * get_numpy
-        * get_steps
-    The first two methods return a copy of the parsed raw data
-    as `pandas.DataFrame` or `numpy.array`.
-    The latter method returns a dictionary
-        {
-            'step1': {
-                'start': start_idx, 
-                'n': length
-            },
-            'step2': {
-                'start': start_idx, 
-                'n': length
-            },
-            
-            ...
-
-            'stepn': {
-                'start': start_idx,
-                'n': length
+    Methods returning the data as it is in the file, without copying it:
+        * get_trace
+        * get_x
+    And information about the data:
+        * get_analysis_type
+        * get_steps, returning a dictionary
+            {
+                'step1': {'start': start_idx, 'n': length},
+                ...
+                'stepn': {'start': start_idx, 'n': length}
             }
-        }
-    of the original stepped data (if the data is stepped). 
 
-    In case the LTSpice raw file consists results of transient analysis,
-    the data can be interpolated, such that it consists evenly-spaced data points. 
+    Some simulators write several analyses to one file. These are listed in `analyses`.
+    Choose one with the `analysis` parameter, or with `select` if the file is already open.
+    Sections with the same analysis and the same variables are treated as steps. This is how
+    Xyce writes `.STEP`, and NGSpice a loop with `write` and `set appendwrite`.
+
+    Parameters
+    ----------
+    raw_path : str or path-like
+        the raw file
+    analysis : str or int (optional)
+        name of the analysis (as in `analyses`) or its position. By default the first one is taken,
+        with a warning if there are more.
+    memmap : bool (default False)
+        map the file instead of loading it into memory. Opening is immediate and only the used
+        parts of the file are loaded. Use it for large files, but only if the file is not
+        overwritten (e.g. by the next simulation) as long as the reader or a trace is in use:
+        the data would change or Python could crash, and Windows does not allow it at all.
     """
 
-    def __init__(self, raw_path=None) -> None:
+    _CHUNK = 8192  # Points copied at once, small enough to stay in the processor cache
+
+    def __init__(self, raw_path=None, analysis: str | int | None = None, memmap: bool = False) -> None:
+        self.raw_path = raw_path
+        self._analysis = analysis
+        self._memmap = memmap
         if raw_path:
-            self.raw_path = raw_path
-            # TODO: maybe find operating point.
             self._parse_header()
             self._parse_rawfile()
-        else:  # For unit testing purposes
-            self.raw_path = None
+
+    @property
+    def analyses(self) -> List[str]:
+        """Names of the analyses in the file."""
+        return [group[0].analysis for group in self._groups]
+
+    def select(self, analysis: str | int) -> RawReader:
+        """Returns a reader of another analysis in the same file. The file is not read again."""
+        other = RawReader()
+        other.raw_path, other._memmap = self.raw_path, self._memmap
+        other._groups, other._analysis = self._groups, analysis
+        other._select_group()
+        other._parse_rawfile()
+        return other
+
+    def get_trace(self, name: str, step: int | None = None) -> np.ndarray:
+        """Returns one variable as a read-only view, without copying the data.
+
+        The view keeps the number type of the file. Its elements are not next to each other in memory,
+        so make a copy with `numpy.array` before heavy computations.
+
+        Parameters
+        ----------
+        name : str
+            name of the variable
+        step : int (optional)
+            number of the step, starting with 1. All steps by default.
+        """
+        (_, idx), = self._check_get_selected_columns(name)
+        return self._data[self._step_slice(step), idx]
+
+    def get_x(self, step: int | None = None) -> np.ndarray:
+        """Returns the x-axis (time, frequency or the swept value) as a read-only view.
+
+        For analyses without an x-axis, such as `.op`, these are the point numbers.
+        """
+        return self._xvar[self._step_slice(step)]
+
+    def _step_slice(self, step):
+        if step is None:
+            return slice(None)
+        entry, = self._check_get_selected_steps(step).values()
+        return slice(entry['start'], entry['start'] + entry['n'])
 
     def get_pandas(self,
                    columns: Tuple[str] | str = 'all',
@@ -199,12 +238,15 @@ class RawReader(LTSpiceReader):
                    **kwargs) -> pd.DataFrame:
         """Returns a copy of the raw data as `pandas.DataFrame`.
 
-        Parameter `columns` can be either a list of column names or 'all'.
-        `steps` can be a list, numpy array, an integer or 'all'. If the data is stepped
-        only a required portion of the data will be returned and a column `step` added 
-        to a data frame. In case the required steps are not in the data, a warning will
-        be shown and only existing steps will be returned, or an empty data frame in case
-        `steps` do not match any existing steps.
+        The first column is the x-axis: `time`, `frequency`, or the name of the swept source or
+        parameter. It is left out for analyses without an x-axis, such as `.op`. Then follow
+        a column `step` and the variables.
+
+        Parameter `columns` can be either a list of column names or 'all'. Upper and lower
+        case are only distinguished if there is an exact match.
+        `steps` can be a list, numpy array, an integer or 'all'. In case the required steps are
+        not in the data, a warning will be shown and only existing steps will be returned, or
+        an empty data frame in case `steps` do not match any existing steps.
 
         For .tran analysis interpolation may be required. If `interpolated` is set to `True`
         the returned data frame will be interpolated for evenly-spaced points. The interpolation
@@ -216,7 +258,7 @@ class RawReader(LTSpiceReader):
         columns : list or str (default is "all")
             names of columns 
         steps : list | integer | str (default "all")
-            steps of the LTspice analysis 
+            steps of the analysis 
         interpolated : boolean (default False)
             whether to interpolate the data (only used when analysis is .tran)
         **kwargs
@@ -234,7 +276,7 @@ class RawReader(LTSpiceReader):
         Returns
         -------
         pandas.DataFrame
-            a copy of the LTSpice data
+            a copy of the data
 
         Raises
         -------
@@ -243,76 +285,28 @@ class RawReader(LTSpiceReader):
 
 
         """
-        try:
-            xvar, data, stepnp, colnames = self._get_data_array(columns,
-                                                                steps,
-                                                                interpolated,
-                                                                **kwargs)
-            xname = 'time' if self.get_analysis_type() == 'transient' else 'frequency'
-            df = pd.DataFrame(
-                np.hstack((xvar.reshape((-1, 1)), stepnp.reshape((-1, 1)), data)),
-                columns=[xname, 'step'] + list(colnames))
-            if df[xname].dtype == 'complex':  # AC analysis
-                df[xname] = np.real(df[xname])  # Cast frequency to float
-                df['step'] = np.real(df['step']).astype(int)  # Cast `step` to integer
-            else:  # A transient analysis.
-                df['step'] = df['step'].astype(int)  # Cast step to integer
-            return df
-        except NotImplementedError as e:
-            raise e
+        # pandas stores each column contiguously, so fill the array this way from the start
+        xvar, data, stepnp, colnames = self._get_data_array(
+            columns, steps, interpolated, dtype=self._output_dtype(), order='F', **kwargs)
+        df = pd.DataFrame(data, columns=list(colnames), copy=False)
+        df.insert(0, 'step', stepnp.astype(int), allow_duplicates=True)
+        if self._has_axis():
+            df.insert(0, self._get_axis_label(), xvar, allow_duplicates=True)
+        return df
 
     def get_numpy(self, columns='all', steps='all', interpolated=False, **kwargs):
         """Returns a copy of the raw data as `numpy.array`.
 
-        Parameter `columns` can be either a tuple of column names or 'all'.
-        `steps` can be a list, numpy array, an integer or 'all'. If the data is stepped
-        only a required portion of the data will be returned and a column `step` added 
-        to a data frame. In case the required steps are not in the data, a warning will
-        be shown and only existing steps will be returned, or an empty data frame in case
-        `steps` do not match any existing steps.
-
-        For .tran analysis interpolation may be required. If `interpolated` is set to `True`
-        the returned data frame will be interpolated for evenly-spaced points. The interpolation
-        parameters can be set as keyword arguments. By default a minimal time span across all steps
-        is taken and maximum number of points is computed.
-        
-        Parameters
-        ----------
-        columns : list or str (default is "all")
-            names of columns 
-        steps : list | integer | str (default "all")
-            steps of the LTspice analysis 
-        interpolated : boolean (default False)
-            whether to interpolate the data (only used when analysis is .tran)
-        **kwargs
-            Additional keyword arguments passed to interpolation, see below
-        
-        Other Parameters
-        ----------------
-        tmin : float
-            smallest time instant (start) for performing interpolation
-        tmax : float
-            largest time instant (stop) for performing interpolation
-        n : int
-            number of evenly-spaced time instants
-
-        Returns
-        -------
-        numpy.array
-            a copy of the LTSpice data
-
-        Raises
-        -------
-        NotImplementedError
-            if an interpolation is performed for data coming from not transient (.tran) analysis
-
-
+        The columns are the same as those of `get_pandas`: the x-axis (if the analysis has one),
+        the step number and the variables. All parameters are described there.
         """
-        try:
-            xvar, data, stepnp, _ = self._get_data_array(columns, steps, interpolated, **kwargs)
-            return np.hstack((xvar.reshape((-1, 1)), stepnp.reshape((-1, 1)), data))
-        except NotImplementedError as e:
-            raise e
+        xvar, data, stepnp, _ = self._get_data_array(columns, steps, interpolated, **kwargs)
+        first = [xvar, stepnp] if self._has_axis() else [stepnp]
+        result = np.empty((len(data), len(first) + data.shape[1]), dtype=self._output_dtype())
+        for i, column in enumerate(first):
+            result[:, i] = column
+        result[:, len(first):] = data
+        return result
 
     def get_steps(self, steps='all'):
         """Returns the dictionary
@@ -333,123 +327,95 @@ class RawReader(LTSpiceReader):
                 'n': length
             }
         }
-        of steps of the original LTSpice simulation.
+        of steps of the original simulation.
         
         Parameters:
         ------------
         steps : list or str (default 'all')
-            the steps of the LTSpice simulation
+            the steps of the simulation
         """
         return self._check_get_selected_steps(steps).copy()
 
     def get_analysis_type(self):
-        """Returns the analysis type of this RawReader instance.        
+        """Returns the analysis type of this RawReader instance.
 
-        The possible values are 'transient' and 'ac'.
-
-        Raises:
-        -------
-        NotImplementedError
-            if the raw file consists analyses other than ac and transient.
+        The possible values are 'transient', 'ac', 'dc', 'op', 'noise', 'integrated noise',
+        'tf', 'pz' (pole-zero), 'sens', 'disto2', 'disto3', 'sp' (S-parameters), 'fft' and
+        'fra' (frequency response analysis). For anything else it is
+        the plot name from the file in lower case.
         """
-        plotname = self.header['Plotname']
-        if re.match('transient', plotname, re.IGNORECASE):
-            return 'transient'
-        elif re.match('ac', plotname, re.IGNORECASE):
-            return 'ac'
-        else:
-            return NotImplementedError("Other analyses are not yet implemented")
-
-    def _parse_rawfile(self):
-        offset = self.header["Binary_offset"]
-        with open(self.raw_path, 'r+b') as rawfile:
-            # Read the file from this offset onwards
-            rawfile.seek(offset, os.SEEK_SET)
-            binary = rawfile.read()
-
-        # Get the binary in the simplest form possible
-        binary = np.frombuffer(binary, dtype='uint8')
-
-        # Get the number of points and variable for further file reading
-        npoints, nvars = self.header['No. Points'], self.header['No. Variables']
-
-        # What is the data type?
-        if self._is_real():
-            xnbytes, datanbytes = 8, 4
-            xtype, datatype = "<f8", "<f4"
-        elif self._is_complex():
-            xnbytes = datanbytes = 16
-            xtype = datatype = "<c16"
-        else:
-            raise ValueError("Uknown flags! Don't know how to read the raw file.")
-
-        # TODO: Check if the length of the file is okay.
-        # How many bytes are there per row of data?
-        bytesperrow = xnbytes + (nvars - 1) * datanbytes
-        endbyte = len(binary)
-        while endbyte % xnbytes != 0:
-            endbyte -= 1
-
-        # We are setting the view using `as_strided`, which is generally not recommended
-        xvar_uncompressed = np.lib.stride_tricks.as_strided(  # Thanks to Pete Lonsdale.
-            np.frombuffer(binary[:endbyte], dtype=xtype),
-            shape=(npoints,),
-            strides=(bytesperrow,))
-
-        xvar = np.abs(xvar_uncompressed)  # To prevent imposing abs on the rest of the data
-
-        # Get the rest of the columns
-        data = np.lib.stride_tricks.as_strided(
-            np.frombuffer(binary[xnbytes:], dtype=datatype),  # Read from the rest of the file
-            shape=(npoints, nvars - 1),
-            strides=(bytesperrow, datanbytes))
-
-        # Append the data in self field
-        self._step_indices = self._compute_step_indices(xvar)  # Create a dictonary of steps or at least steps offsets
-        self._data = data
-        self._xvar = xvar
+        return analysis_from_plotname(self.header['Plotname'])
 
     def _parse_header(self) -> None:
-        with open(self.raw_path, 'r+b') as rawfile:
-            # Map the first part not to have to read it into the memory
-            mm = mmap.mmap(rawfile.fileno(), 0)  # Map the whole file in place, not to run into memory issues
-            # Check what is the enoding of the file
-            title = mm.read(6)
-            if title.decode(ENC_UTF8) == 'Title':
-                encoding = ENC_UTF8
-            elif title.decode(ENC_UTF16LE) == 'Tit':
-                encoding = ENC_UTF16LE
-            else:
-                mm.close()
-                raise ValueError(f"Unknown encoding of the file {self.raw_path}")
-            # Find the binary part and get the results back
-            # TODO: Implement ASCII.
-            offset = mm.find("Binary:\n".encode(encoding))
-            mm.close()
-            # Create the header from the first part of the file
-            headerlines = rawfile.read(offset)
-            header = headerlines.decode(encoding).replace("\r", "\n").split("\n")  # Useful for windows
-            offset += 16 if encoding == ENC_UTF16LE else 8
-            self.header = RawReader._header_to_dict(header, offset, encoding)
+        # Sections with the same analysis and variables are steps, also when they alternate with others
+        groups = {}
+        for plot in read_plots(self.raw_path, self._memmap):
+            groups.setdefault(plot.signature, []).append(plot)
+        self._groups = list(groups.values())
+        self._select_group()
+
+    def _select_group(self):
+        names = self.analyses
+        analysis = self._analysis
+        if analysis is None:
+            if len(names) > 1:
+                warnings.warn(f"There are several analyses in the file: {', '.join(names)}. Reading "
+                              f"'{names[0]}'. Use the parameter `analysis` to choose another one.")
+            index = 0
+        elif isinstance(analysis, str):
+            if analysis not in names:
+                raise ValueError(f"There is no analysis '{analysis}' in the file, only: {', '.join(names)}.")
+            if names.count(analysis) > 1:
+                positions = [i for i, name in enumerate(names) if name == analysis]
+                warnings.warn(f"There are several '{analysis}' analyses with different variables in the file. "
+                              f"Reading the first one. Their positions are {positions}.")
+            index = names.index(analysis)
+        else:
+            index = analysis
+        self._plots = self._groups[index]
+        self.header = dict(self._plots[0].header)
+        self.header['No. Points'] = sum(len(plot.data) for plot in self._plots)
+
+    def _parse_rawfile(self):
+        plots = self._plots
+        if len(plots) == 1:
+            self._xvar, self._data = plots[0].x, plots[0].data
+            self._step_indices = self._compute_step_indices(self._xvar)
+        else:
+            axes = [plot.x for plot in plots]
+            self._xvar = np.concatenate(axes)
+            self._data = np.concatenate([plot.data for plot in plots])
+            self._step_indices, start = {}, 0
+            for x in axes:
+                for entry in self._compute_step_indices(x).values():
+                    self._step_indices[f"step{len(self._step_indices) + 1}"] = {
+                        'start': start + entry['start'], 'n': entry['n']}
+                start += len(x)
+        self._xvar.flags.writeable = False
+        self._data.flags.writeable = False
 
     def _compute_step_indices(self, xvar):
-        if self._is_stepped():
+        is_dc = self.header.get('Plotname') and self.get_analysis_type() == 'dc'
+        if not self._has_axis():  # Every point is a complete result
+            start_indices = np.arange(len(xvar))
+        elif is_dc:
+            # A sweep can also go downwards. A nested sweep is not marked as stepped, but it
+            # always returns to its first value.
+            difference = np.diff(xvar)
+            direction = np.sign(difference[np.flatnonzero(difference)[:1]])
+            is_start = difference * (direction[0] if len(direction) else 1) < 0
+            if not self._is_stepped():
+                is_start &= xvar[1:] == xvar[0]
+            start_indices = np.insert(np.flatnonzero(is_start) + 1, 0, 0)
+        elif self._is_stepped():
             start_indices = np.insert(np.flatnonzero(np.diff(xvar) < 0) + 1, 0, 0)
-            lengths = np.append(start_indices[1:], len(xvar)) - start_indices
-            steps = range(1, len(start_indices) + 1)
-            return {
-                f"step{step}": {
-                    'start': start_indices[i],
-                    'n': lengths[i]
-                } for i, step in enumerate(steps)
-            }
         else:
-            return {
-                "step1": {
-                    "start": 0,
-                    "n": len(xvar)
-                }
-            }
+            start_indices = np.array([0])
+        lengths = np.append(start_indices[1:], len(xvar)) - start_indices
+        return {
+            f"step{i + 1}": {'start': start, 'n': n}
+            for i, (start, n) in enumerate(zip(start_indices.tolist(), lengths.tolist()))
+        }
 
     @staticmethod
     def _steps_dict_to_numpy_array(steps_dict):
@@ -460,165 +426,124 @@ class RawReader(LTSpiceReader):
         reps = list(zip(*reps))
         return np.repeat(reps[0], reps[1])
 
-    @staticmethod
-    def _header_to_dict(headerlist, offset, encoding):
-        assert type(headerlist) is list
-        # For the variables columns make the binary stride
-        header_dict = {}
-        variables_idx = None
-        for idx, line in enumerate(headerlist):
-            searched = re.search(r'([A-Za-z. ]+):(.*)$', line)
-            key, value = searched.group(1).strip(), searched.group(2).strip()
-            # Some values are numerical, such no. points, no. variables etc.
-            if re.match(r'Offset', key, re.IGNORECASE):
-                # Cast to number
-                value = float(value)
-            elif re.match(r'No. Variables|No. Points', key, re.IGNORECASE):
-                # Cast to integer
-                value = int(value)
-            elif re.match(r'Date', key, re.IGNORECASE):
-                # Create a datetime object
-                value = datetime.strptime(value, "%a %b %d %H:%M:%S %Y")
-            elif re.match(r'Flags', key, re.IGNORECASE):
-                # Flags should be separated
-                value = value.split(" ")
-            elif re.match(r'^Variable', key, re.IGNORECASE):
-                # The rest until `Data` flag should be the variable description
-                variables_idx = idx + 1
-                break
-            # Append the dictionary
-            header_dict[key] = value
+    def _output_dtype(self):
+        return np.result_type(self._data.dtype, float)
 
-        if variables_idx is not None:
-            # Variables should be the last thing before `Data` flag
-            # and `Data` flag is the last thing in `header_lines`
-            # `key` should be 'variables'
-            header_dict[key] = {}
-            for i, line in enumerate(headerlist[variables_idx:(len(headerlist) - 1)]):
-                ls = line.strip().split('\t')[1:]
-                colname = ls[0]
-                header_dict[key][colname] = {
-                    'Index': i,
-                    'Description': ls[1]
-                }
-            header_dict["Binary_offset"] = offset  # Append the number of lines at which "Data" or "Binary" appears
-            header_dict["Encoding"] = encoding
-        return header_dict
-
-    def _get_data_array(self, columns='all', steps='all', interpolated=False, **kwargs):
-        try:  # First get the columns
-            cols = self._check_get_selected_columns(selection=columns)
-            cols, idxs = list(zip(*cols))
-        except ValueError as e:
-            raise e
+    def _get_data_array(self, columns='all', steps='all', interpolated=False, dtype=None, order='C', **kwargs):
+        cols, idxs = zip(*self._check_get_selected_columns(selection=columns))
+        dtype = dtype or self._data.dtype
 
         try:  # Get the steps
             step_dict = self._check_get_selected_steps(steps)
         except ValueError as e:
-            warnings.warn("%s Returning empty array.".format(str(e)))
-            return np.array([]), np.array([]), np.array([]), cols
+            warnings.warn(f"{e} Returning empty array.")
+            return np.empty(0), np.empty((0, len(cols)), dtype=dtype), np.empty(0, dtype=int), cols
 
-        if len(cols) == len(self._get_all_column_names()) \
-                and len(step_dict) == len(self._get_all_steps()) and not interpolated:
-            # Return a copy of the whole data 
-            return self._xvar.copy(), self._data.copy(), self._steps_dict_to_numpy_array(step_dict), cols
+        if interpolated:
+            return self._interpolate(cols, idxs, step_dict, dtype, order, **kwargs)
 
-        if not interpolated:
-            arrlist, xvar = [], np.array([], dtype=self._xvar.dtype)
-            for _, sv in step_dict.items():
-                start, numpoints = sv['start'], sv['n']
-                arrpart = self._data[start:(start + numpoints), idxs].copy()
-                arrpart = arrpart.reshape((numpoints), len(cols))
-                arrlist.append(arrpart)
-                xvar = np.concatenate([xvar, self._xvar[start:(start + numpoints)].copy()])
-            return xvar, np.concatenate(arrlist), self._steps_dict_to_numpy_array(step_dict), cols
-        else:
-            if self.get_analysis_type() != 'transient':
-                raise NotImplementedError("Only linear interpolation provided. "
-                                          "Recommended to use only with transient analysis.")
+        # Copy steps which follow each other at once
+        runs = []
+        for entry in step_dict.values():
+            start, stop = entry['start'], entry['start'] + entry['n']
+            if runs and runs[-1][1] == start:
+                runs[-1][1] = stop
+            else:
+                runs.append([start, stop])
+        xvar = np.concatenate([self._xvar[start:stop] for start, stop in runs])
+        data = np.empty((len(xvar), len(cols)), dtype=dtype, order=order)
+        selected = slice(None) if idxs == tuple(range(self._data.shape[1])) else list(idxs)
+        position = 0
+        for start, stop in runs:
+            for i in range(start, stop, self._CHUNK):
+                part = self._data[i:min(i + self._CHUNK, stop)][:, selected]
+                data[position:position + len(part)] = part
+                position += len(part)
+        return xvar, data, self._steps_dict_to_numpy_array(step_dict), cols
 
-            defaults = {  # Default values if keywords are not present
-                'n': max([v['n'] for v in step_dict.values()]),
-                'tmin': max([self._xvar[v['start']] for v in step_dict.values()]),
-                'tmax': min([self._xvar[v['start'] + v['n'] - 1] for v in step_dict.values()])
-            }
-            n = kwargs.get("n", defaults['n'])
-            tmin = kwargs.get("tmin", defaults['tmin'])
-            tmax = kwargs.get("tmax", defaults['tmax'])
-            # Preallocate the array for holding the interpolated version of the data.
-            nsteps, ncol = len(step_dict), len(cols)
-            tt = np.linspace(tmin, tmax, n, dtype=self._data.dtype)
-            interp_xvar = np.tile(tt, nsteps)
-            interp_data = np.zeros(shape=(nsteps * n, ncol), dtype=self._data.dtype)
-            for i, v in enumerate(step_dict.values()):
-                # apply along rows axis-0 - returns new array so can be used with strided view
-                stepidx = slice(v['start'], v['start'] + v['n'])
-                interp_data[slice(i * n, (i + 1) * n), idxs] = np.apply_along_axis(
-                    func1d=lambda y: np.interp(tt, self._xvar[stepidx], y), \
-                    axis=0, arr=self._data[stepidx, idxs])
-            return interp_xvar, interp_data, self._steps_dict_to_numpy_array({
-                k: {'start': i * n, 'n': n} for i, k in enumerate(step_dict.keys())
-            }), cols
+    def _interpolate(self, cols, idxs, step_dict, dtype, order, n=None, tmin=None, tmax=None):
+        if self.get_analysis_type() != 'transient':
+            raise NotImplementedError("Only linear interpolation provided. "
+                                      "Recommended to use only with transient analysis.")
+        slices = [slice(v['start'], v['start'] + v['n']) for v in step_dict.values()]
+        n = max(s.stop - s.start for s in slices) if n is None else n
+        tmin = max(self._xvar[s.start] for s in slices) if tmin is None else tmin
+        tmax = min(self._xvar[s.stop - 1] for s in slices) if tmax is None else tmax
+
+        tt = np.linspace(tmin, tmax, n)
+        data = np.empty((len(slices) * n, len(cols)), dtype=dtype, order=order)
+        for i, s in enumerate(slices):
+            for j, idx in enumerate(idxs):
+                data[i * n:(i + 1) * n, j] = np.interp(tt, self._xvar[s], self._data[s, idx])
+        steps = self._steps_dict_to_numpy_array({k: {'n': n} for k in step_dict})
+        return np.tile(tt, len(slices)), data, steps, cols
 
     def _check_get_selected_columns(self, selection):
-        # Sort columns names with respect to the index -- get rid of the first name
-        available_columns = sorted([(k, v['Index'] - 1) for k, v in self.header['Variables'].items()],
-                                   key=lambda x: x[1])
-        _ = available_columns.pop(0)  # pop x-axis column
-        if isinstance(selection, str) and re.match('all', selection, re.IGNORECASE):
-            return available_columns
-
-        if type(selection) is str:
+        """Returns pairs (name, column in the data), in the order of the selection."""
+        available = {name: i for i, name in enumerate(self._get_all_column_names())}
+        if isinstance(selection, str):
+            if selection.lower() == 'all':
+                return list(available.items())
             selection = [selection]
 
-        unknown_cols = []  # Check selected columns exist in the data.
-        acolnms = [acol for acol, _ in available_columns]
-        n = len(selection)
-        for _ in range(n):
-            if selection[-1] not in acolnms:
-                unknown_cols.append(selection.pop())
+        # LTspice writes V(out) and NGSpice v(out), but for SPICE these are the same.
+        # The requested spelling is returned, so the same script works for both.
+        ignoring_case = {}
+        for name, i in available.items():
+            ignoring_case.setdefault(name.lower(), i)
 
-        if len(selection) == 0:  # Is there anything left?
+        selected, unknown_cols = [], []
+        for name in selection:
+            idx = available.get(name, ignoring_case.get(name.lower()))
+            if idx is None:
+                unknown_cols.append(name)
+            else:
+                selected.append((name, idx))
+
+        if len(selected) == 0:  # Is there anything left?
             raise ValueError("No columns could be selected.")
-
         if len(unknown_cols) > 0:
-            warnings.warn(
-                f"Columns: {','.join(reversed(unknown_cols)) if len(unknown_cols) > 1 else unknown_cols[0]} are not present in the data. Proceeding with the remaining columns.")
-        # All checks passed - iterate through `available_columns` to return sorted version.
-        # Update: return columns in the order of appearance
-        available_columns_dict = {col: idx for col, idx in available_columns}
-        return [(col, available_columns_dict[col]) for col in selection]
+            warnings.warn(f"Columns: {','.join(unknown_cols)} are not present in the data. "
+                          f"Proceeding with the remaining columns.")
+        return selected
 
     def _check_get_selected_steps(self, selection):
-        # Quietly assuming (for now) that we have either string or list-like flat object
-        if isinstance(selection, str) and re.match('all', selection, re.IGNORECASE):
-            return self._step_indices.copy()
-        elif isinstance(selection, str):
-            raise ValueError("`selection` can be 'all' or a list of ints")
-        else:
-            assert isinstance(selection[0], int)
-            unselected, selected = [], {}
-            for s in selection:
-                key = f"step{int(s)}"
-                if key in self._step_indices.keys():
-                    selected[key] = self._step_indices[key]
-                else:
-                    unselected.append(s)
-            if len(unselected) > 0:
-                warnings.warn(
-                    f"Steps: {','.join([str(u) for u in unselected]) if len(unselected) > 1 else unselected[0]} are not present in the dataset and will be omitted")
-            if len(selected) == 0:
-                raise ValueError("There are no valid steps in the data!")
-            return selected
+        if isinstance(selection, str):
+            if selection.lower() == 'all':
+                return self._step_indices.copy()
+            raise ValueError("`selection` can be 'all', an int or a list of ints")
+
+        unselected, selected = [], {}
+        for s in np.atleast_1d(selection).tolist():
+            key = f"step{int(s)}"
+            if key in self._step_indices:
+                selected[key] = self._step_indices[key]
+            else:
+                unselected.append(s)
+        if len(unselected) > 0:
+            warnings.warn(f"Steps: {','.join(str(u) for u in unselected)} are not present in the dataset "
+                          f"and will be omitted")
+        if len(selected) == 0:
+            raise ValueError("There are no valid steps in the data!")
+        return selected
 
     def _get_all_column_names(self):
-        return list(self.header['Variables'].keys())[1:]
+        names = list(self.header['Variables'].keys())
+        return names[1:] if self._has_axis() else names
 
     def _get_xname(self):
         return list(self.header['Variables'].keys())[0]
 
+    def _get_axis_label(self):
+        """Name of the x-axis column. The same for all simulators, e.g. `frequency` and not `FREQUENCY`."""
+        name = self._get_xname()
+        return name.lower() if name.lower() in ('time', 'frequency') else name
+
     def _get_all_steps(self):
         return list(self._step_indices.keys())
+
+    def _has_axis(self):
+        return self._plots[0].has_axis if hasattr(self, '_plots') else True
 
     """
     Several checks mostly going through Flags in the header.
@@ -730,6 +655,7 @@ if __name__ == "__main__":
     raw_group.add_argument("--steps", "-s",
                            required=False,
                            nargs="*",
+                           type=int,
                            default='all')
     raw_group.add_argument("--interpolated", "-i",
                            required=False,
