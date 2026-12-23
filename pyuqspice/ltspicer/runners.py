@@ -62,6 +62,7 @@ class SpiceRunner:
         Runs the simulation and waits until it is finished.
 
         The raw and the log file are created next to `file_to_run` and have the same name.
+        Those of a previous run are removed first.
 
         Parameters
         ----------
@@ -86,26 +87,20 @@ class SpiceRunner:
         raw, log = base + self.raw_extension, base + '.log'
         raw_path, log_path = os.path.join(folder, raw), os.path.join(folder, log)
 
-        # An old raw file must not be mistaken for the result of this run
-        before = self._state(raw_path)
+        # Old files must not be mistaken for the result of this run
+        for path in (raw_path, log_path):
+            if os.path.exists(path):
+                os.remove(path)
         process = subprocess.run(self._command(file, raw, log, ascii), cwd=folder,
                                  env=self._environment(ascii), timeout=timeout,
                                  stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         if process.returncode != 0:
             reason = f"finished with the error code {process.returncode}"
-        elif self._state(raw_path) in (None, before):
+        elif not os.path.exists(raw_path):
             reason = f"did not create {raw}"
         else:
             return SimulationResult(raw_path, log_path if os.path.exists(log_path) else None)
         raise SimulationError(f"{self.name} {reason}.\n{self._last_messages(log_path, process.stdout)}")
-
-    @staticmethod
-    def _state(path):
-        try:
-            status = os.stat(path)
-        except FileNotFoundError:
-            return None
-        return status.st_mtime_ns, status.st_size, status.st_ino
 
     @staticmethod
     def _last_messages(log_path, output, count=20):

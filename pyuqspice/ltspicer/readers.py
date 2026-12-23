@@ -92,6 +92,8 @@ class NetlistReader(InputReader):
         # The first line is a title and can be anything. LTspice starts it with an asterisk.
         with open(netlist_path, 'rb') as netlist:
             first_bytes = netlist.read(2)
+        if first_bytes in (b'\xff\xfe', b'\xfe\xff'):  # With a byte order mark
+            return 'utf-16'
         return ENC_UTF16LE if first_bytes[1:] == b'\0' else ENC_UTF8
 
 
@@ -147,7 +149,7 @@ class RawReader(LTSpiceReader):
     Methods returning a copy of the data, as `pandas.DataFrame` or `numpy.array`:
         * get_pandas
         * get_numpy
-    Methods returning the data as it is in the file, without copying it:
+    Methods returning a view of the data, with the number type of the file and without another copy:
         * get_trace
         * get_x
     And information about the data:
@@ -176,6 +178,8 @@ class RawReader(LTSpiceReader):
         parts of the file are loaded. Use it for large files, but only if the file is not
         overwritten (e.g. by the next simulation) as long as the reader or a trace is in use:
         the data would change or Python could crash, and Windows does not allow it at all.
+        If the steps are in separate sections of the file (Xyce, or a loop in NGSpice), the
+        selected analysis is still loaded into memory, to join them.
     """
 
     _CHUNK = 8192  # Points copied at once, small enough to stay in the processor cache
@@ -430,7 +434,8 @@ class RawReader(LTSpiceReader):
         return np.result_type(self._data.dtype, float)
 
     def _get_data_array(self, columns='all', steps='all', interpolated=False, dtype=None, order='C', **kwargs):
-        cols, idxs = zip(*self._check_get_selected_columns(selection=columns))
+        selection = self._check_get_selected_columns(selection=columns)
+        cols, idxs = tuple(name for name, _ in selection), tuple(idx for _, idx in selection)
         dtype = dtype or self._data.dtype
 
         try:  # Get the steps
@@ -655,7 +660,6 @@ if __name__ == "__main__":
     raw_group.add_argument("--steps", "-s",
                            required=False,
                            nargs="*",
-                           type=int,
                            default='all')
     raw_group.add_argument("--interpolated", "-i",
                            required=False,

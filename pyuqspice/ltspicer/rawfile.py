@@ -297,8 +297,11 @@ def _is_fast_access(header):
 def _is_section_end(buffer, position, encoding):
     if position > len(buffer):
         return False
-    return _next_header(buffer, position, encoding) is not None \
-        or not buffer[position:position + 64].tobytes().strip(b'\r\n\0 ')
+    if _next_header(buffer, position, encoding) is not None:
+        return True
+    # At most a few line ends can follow. Zeros are not skipped, they can be a part of the data.
+    rest = buffer[position:position + 64].tobytes()
+    return len(rest) < 64 and not rest.decode(encoding, errors='replace').strip('\r\n')
 
 
 def _next_header(buffer, position, encoding):
@@ -328,9 +331,7 @@ def _read_ascii(buffer, start, header, encoding):
     per_point = 1 + (2 if complex_x else 1) + (nvars - 1) * (2 if is_complex else 1)
     # Convert only what is needed, Xyce may write a message after the data
     wanted = -1 if npoints is None else npoints * per_point
-    with warnings.catch_warnings():
-        warnings.simplefilter('ignore', DeprecationWarning)  # Text after the last number
-        numbers = np.fromstring(text.replace(',', ' '), dtype=float, sep=' ', count=wanted)
+    numbers = _parse_numbers(text.replace(',', ' '), wanted)
     if len(numbers) < wanted or npoints is None:
         npoints = len(numbers) // per_point
         warnings.warn(f"The raw file is incomplete, the simulation was probably interrupted. "
@@ -340,4 +341,22 @@ def _read_ascii(buffer, start, header, encoding):
     data = table[:, first:]
     if is_complex:
         data = data[:, ::2] + 1j * data[:, 1::2]
-    return table[:, 1], data, end
+    x = table[:, 1] + 1j * table[:, 2] if complex_x else table[:, 1]
+    return x, data, end
+
+
+def _parse_numbers(text, count):
+    """Converts `count` numbers (all if it is -1), or fewer if there is something else before the end."""
+    with warnings.catch_warnings():
+        warnings.simplefilter('error', DeprecationWarning)
+        try:
+            return np.fromstring(text, dtype=float, sep=' ', count=count)
+        except (ValueError, DeprecationWarning):  # Depends on the version of NumPy
+            pass
+    numbers = []
+    for word in text.split():
+        try:
+            numbers.append(float(word))
+        except ValueError:
+            break
+    return np.array(numbers)

@@ -24,7 +24,7 @@ def find_executable(name, path=None, env_variable=None, commands=(), candidates=
     if path:
         path = os.path.expanduser(path)
         # A command, such as `ngspice`, is fine as well
-        found = path if os.path.isfile(path) and os.access(path, os.X_OK) else shutil.which(path)
+        found = path if _is_usable(path) else shutil.which(path)
         if found:
             return os.path.abspath(found)
         raise FileNotFoundError(f"The executable path: {path} could not be found or I cannot access it.")
@@ -32,14 +32,20 @@ def find_executable(name, path=None, env_variable=None, commands=(), candidates=
     for command in commands:
         found = shutil.which(command)
         if found:
-            return found
+            return os.path.abspath(found)  # The simulator is started from another folder
     for candidate in candidates:
         # In case of several versions take the last one
         for found in sorted(glob.glob(os.path.expanduser(candidate)), reverse=True):
-            if os.path.isfile(found) and os.access(found, os.X_OK):
+            if _is_usable(found):
                 return found
     hint = f" or set the environment variable {env_variable}" if env_variable else ""
     raise FileNotFoundError(f"{name} could not be found. Provide the path to the executable{hint}.")
+
+
+def _is_usable(path):
+    """Can the file be started? Wine only has to read a Windows program."""
+    by_wine = sys.platform != 'win32' and path.lower().endswith('.exe')
+    return os.path.isfile(path) and os.access(path, os.R_OK if by_wine else os.X_OK)
 
 
 class LTPathFinder:

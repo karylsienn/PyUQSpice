@@ -14,7 +14,7 @@ ENC_UTF8 = 'utf8'
 
 def _find_insertion_index(netlist: List[str]) -> int:
     """Index of the line before which commands can be added: .backanno (LTspice), .end or the end of the file."""
-    for pattern in (r'\s*\.backanno\b', r'\s*\.end\s*$'):
+    for pattern in (r'\s*\.backanno\b', r'\s*\.end(\s|;|$)'):
         for idx, command in enumerate(netlist):
             if re.match(pattern, command, re.IGNORECASE):
                 return idx

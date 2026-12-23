@@ -1,5 +1,6 @@
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import textwrap
@@ -128,6 +129,32 @@ class LayoutTests(TemporaryFolderTest):
             content = section("AC Analysis", "complex", FREQUENCY, 4, kind="Values") + rows.encode()
             a, b = self.data.T
             self.check(content + b"End of Xyce(TM) Simulation\n", data=np.column_stack((a + 1j * b, b + 1j * a)))
+
+    def test_zeros_are_not_the_end_of_the_file(self):
+        header = section("Transient Analysis", "real forward", TIME, 4, command="LTspice", encoding="utf-16 le")
+        self.data[2:] = 0
+        self.x[:] = [1e-3, 2e-3, 0, 0]
+        self.check(header + self.rows("<f8", "<f8"))
+
+    def test_ascii_complex_without_axis(self):
+        names = [("pole(1)", "voltage"), ("pole(2)", "voltage")]
+        content = section("Pole-Zero Analysis", "complex", names, 1, kind="Values") + b"0\t\t-1.0,2.0\n\t-1.0,-2.0\n"
+        reader = RawReader(self.write("test.raw", content))
+        np.testing.assert_array_equal(reader.get_numpy(), [[1, -1 + 2j, -1 - 2j]])
+
+    def test_ascii_incomplete_with_a_message(self):
+        for npoints in ("", 9):  # Xyce leaves the number empty when it is interrupted
+            content = section("Transient Analysis", "real", TIME[:2], npoints, kind="Values")
+            content += b"0\t\t0.0\n\t1.5\n1\t\t0.1\n\t2.5\nSimulation aborted\n"
+            with self.assertWarnsRegex(UserWarning, "incomplete"):
+                reader = RawReader(self.write("test.raw", content))
+            np.testing.assert_array_equal(reader.get_numpy(), [[0, 1, 1.5], [0.1, 1, 2.5]])
+
+    def test_only_the_axis(self):
+        header = section("Transient Analysis", "real", TIME[:1], 4)
+        reader = RawReader(self.write("test.raw", header + self.x.astype("<f8").tobytes()))
+        self.assertEqual(list(reader.get_pandas().columns), ["time", "step"])
+        self.assertEqual(reader.get_numpy().shape, (4, 2))
 
     def test_incomplete_file(self):
         header = section("Transient Analysis", "real forward", TIME, 9, command="LTspice")
@@ -270,7 +297,7 @@ class RunnerTests(TemporaryFolderTest):
         path = os.path.join(self.folder, ".wine", "drive_c", "Program Files", "LTC", "LTspiceXVII", "XVIIx64.exe")
         os.makedirs(os.path.dirname(path))
         with open(path, "w"):
-            os.chmod(path, 0o755)
+            os.chmod(path, 0o644)  # Wine does not need the permission to execute it
         self.assertEqual(LTPathFinder.find_exe_ltspice_path(), path)
         runner = get_runner("ltspice")
         self.assertEqual(runner._command("a b.net", "a b.raw", "a b.log", False), ["wine", path, "-b", "a b.net"])
@@ -288,11 +315,47 @@ class RunnerTests(TemporaryFolderTest):
 
         netlist = self.write("test.cir", "* title\n")
         self.write("test.raw", "old")
-        with self.assertRaisesRegex(SimulationError, "did not create test.raw\\.\nhello"):
+        self.write("test.log", "old message")
+        with self.assertRaisesRegex(SimulationError, "did not create test.raw\\.\nhello$"):
             DoesNothing().run(netlist)
 
 
+    @unittest.skipIf(sys.platform == "win32", "Needs a file with the permission to execute it")
+    def test_relative_entry_in_path(self):
+        self.addCleanup(os.chdir, os.getcwd())
+        self.addCleanup(os.environ.update, {"PATH": os.environ["PATH"]})
+        os.makedirs(os.path.join(self.folder, "bin"))
+        os.chmod(self.write(os.path.join("bin", "some-simulator"), ""), 0o755)
+        os.chdir(self.folder)
+        os.environ["PATH"] = "bin"
+        self.assertTrue(os.path.isabs(find_executable("Some", commands=("some-simulator",))))
+
+    def test_command_line(self):
+        output = os.path.join(self.folder, "out.csv")
+        for steps, rows in (([], 12), (["--steps", "1", "3"], 8)):
+            subprocess.run([sys.executable, "-m", "pyuqspice.ltspicer.readers", "-r", "RawReader",
+                            "-f", STEPPED_RAW, "-o", output, *steps], check=True, stdout=subprocess.DEVNULL)
+            self.assertEqual(len(pd.read_csv(output)), rows)
+
+
 class SweeperTests(TemporaryFolderTest):
+
+    def test_netlist_with_byte_order_mark(self):
+        path = self.write("test.net", "* title\n.end\n".encode("utf-16"))
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            Sweeper().add_sweep(path, pd.DataFrame({"R": [10]}))
+        with open(path, encoding="utf-16") as file:
+            lines = file.read().splitlines()
+        self.assertEqual((lines[0], lines[2], lines[-1]), ("* title", ".step param Rx list 1", ".end"))
+
+    def test_sweep_is_before_the_end(self):
+        for end in (".end ; done", ".END", ".end;"):
+            path = self.write("test.net", f"* title\n.subckt a b\n.ends\n{end}\n")
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                Sweeper().add_sweep(path, pd.DataFrame({"R": [10]}))
+            self.assertEqual(NetlistReader.read(path)[-1], end)
 
     def test_sweep_of_a_netlist_without_backanno(self):
         path = self.write("test.net", "* title\nR1 a 0 {R}\n.end\n")
