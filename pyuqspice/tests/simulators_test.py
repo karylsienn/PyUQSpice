@@ -5,6 +5,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
+import unittest.mock
 import warnings
 
 import numpy as np
@@ -521,7 +522,12 @@ class NGSpiceTests(TemporaryFolderTest):
 
     def test_format_wins_over_settings_of_the_user(self):
         # NGSpice for Windows is delivered with settings that choose text files
-        self.write(".spiceinit", "* my settings\nset filetype=ascii\n")
+        home = os.path.join(self.folder, "home")
+        os.mkdir(home)
+        self.write(os.path.join("home", ".spiceinit"), "* my settings\nset filetype=ascii\n")
+        environment = unittest.mock.patch.dict(os.environ, {"HOME": home, "USERPROFILE": home})
+        environment.start()
+        self.addCleanup(environment.stop)
         path = self.write("test.cir", self.NETLIST.replace("{cload}", "1n"))
         for ascii in (False, True):
             result = NGSpiceRunner().run(path, ascii=ascii)

@@ -175,7 +175,8 @@ class NGSpiceRunner(SpiceRunner):
     @contextlib.contextmanager
     def _environment(self, folder, ascii):
         # The settings delivered with NGSpice for Windows choose text files. Only the user's settings
-        # file is read after them, so NGSpice gets a copy of it with one more line.
+        # file is read after them, so NGSpice gets a copy of it with one more line. (Newer versions
+        # prefer a settings file next to the netlist, which then decides. Both formats can be read.)
         with tempfile.TemporaryDirectory() as settings_folder:
             with open(os.path.join(settings_folder, '.spiceinit'), 'wb') as file:
                 file.write(self._user_settings(folder))
