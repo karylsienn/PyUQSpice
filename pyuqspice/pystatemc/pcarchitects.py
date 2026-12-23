@@ -118,17 +118,18 @@ class PCArchitect:
         if not pc_expansion and not self.pc_expansion:
             raise ValueError("There is no Polynomial Chaos expansion to computer the confidence intervals.")
         elif pc_expansion:
-            return self._get_confidence_interval(pc_expansion, float(level), n_samples)
+            return PCArchitect._get_confidence_interval(pc_expansion, float(level), n_samples)
         else:
-            return self._get_confidence_interval(self.pc_expansion, float(level), n_samples)
+            return PCArchitect._get_confidence_interval(self.pc_expansion, float(level), n_samples)
 
-    def _get_confidence_interval(self,
-                                 pc_expansion: Tuple[ot.metamodel.FunctionalChaosResult],
+    @staticmethod
+    def _get_confidence_interval(pc_expansion: Tuple[ot.metamodel.FunctionalChaosResult],
                                  level: float,
                                  n_samples: int) -> Dict[str, pd.DataFrame]:
         assert level in (68.0, 95.0, 99.7)
         tail = (100.0 - level) / 2
-        samples = self.experimental_designer.distribution.getSample(n_samples)
+        # The expansions may come from another architect, so use the inputs they were fitted for.
+        samples = pc_expansion[0].getDistribution().getSample(n_samples)
         bounds = np.asarray([np.percentile(np.asarray(pc.getMetaModel()(samples)), [tail, 100.0 - tail], axis=0)
                              for pc in pc_expansion])
         output_description = [str(name) for name in pc_expansion[0].getMetaModel().getOutputDescription()]
@@ -205,20 +206,34 @@ class PCArchitect:
 
         In case neither column "frequency" not "time" is  present in the `output_samples`,
         number of rows in both `output_samples` and `input_samples` are assumed to be equal.
-        The rows of the output samples have to be in the same order as the rows of the input samples. A column
-        "step" is used to put them in that order and is not modelled as an output.
+        Each row of the input samples is one simulation. Without a column "step", the rows of the output samples
+        have to be in the same order. If the output samples have a column "step", it is not modelled as an output:
+
+        * with a column "step" in the input samples as well, the rows are matched by step number;
+        * otherwise the steps have to appear in ascending order, matching the input rows from top to bottom.
+
+        In both cases the results are ordered by time or frequency.
 
         Returns one expansion per time or frequency point, or a tuple with a single expansion when there is
         neither a "time" nor a "frequency" column.
 
         """
-        input_columns = set(input_samples.columns)
         input_columns_ed = set(self.experimental_designer.variables.keys())
+        if 'step' in input_samples.columns and 'step' not in input_columns_ed:
+            input_steps = input_samples['step']
+            input_samples = input_samples.drop(columns='step')
+        else:
+            input_steps = None
+        input_columns = set(input_samples.columns)
         if len(input_columns - input_columns_ed) > 0 or len(input_columns_ed - input_columns) > 0:
             raise ValueError("Check your input columns.")
         input_samples = input_samples[list(self.experimental_designer.variables.keys())]
         if 'step' in output_samples.columns:
-            output_samples = output_samples.sort_values('step', kind='stable').drop(columns='step')
+            input_samples = self._match_steps(input_samples, input_steps, output_samples['step'])
+            sort_columns = ['step'] + [name for name in ('time', 'frequency') if name in output_samples.columns]
+            output_samples = output_samples.sort_values(sort_columns, kind='stable').drop(columns='step')
+        elif input_steps is not None:
+            raise ValueError("The input samples have a column 'step', but the output samples do not.")
         # Check if time or frequency is present in the columns, in case there is set it as index.
         output_columns = output_samples.columns
         if 'time' in output_columns and 'frequency' in output_columns:
@@ -247,6 +262,23 @@ class PCArchitect:
                                                       max_total_degree=max_total_degree)
             self.pc_expansion = (pc_expansion,)
             return self.pc_expansion
+
+    @staticmethod
+    def _match_steps(input_samples: pd.DataFrame,
+                     input_steps: pd.Series | None,
+                     output_steps: pd.Series) -> pd.DataFrame:
+        """Returns the input samples in ascending order of the steps in the output samples."""
+        steps = output_steps.unique()
+        if input_steps is None:
+            if (np.diff(steps) < 0).any():
+                raise ValueError("The steps of the output samples are not in ascending order. "
+                                 "Add a column 'step' to the input samples to match them.")
+            if len(steps) != len(input_samples):
+                raise ValueError(f"There are {len(input_samples)} input samples, but {len(steps)} output steps.")
+            return input_samples
+        if input_steps.duplicated().any() or set(input_steps) != set(steps):
+            raise ValueError("The input and output samples have to contain the same steps, once per input sample.")
+        return input_samples.iloc[np.argsort(input_steps.to_numpy(), kind='stable')]
 
     def _compute_pc_expansion(self,
                               input_samples: np.array,

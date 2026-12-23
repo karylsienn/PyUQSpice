@@ -61,16 +61,47 @@ class PolynomialChaosTests(unittest.TestCase):
         self.assertEqual(len(architect.pc_expansion), 1)
         self.assertAlmostEqual(architect.get_mean()["V"][0], 3)
 
-    def test_frequency_and_step_columns(self):
+    def stepped_outputs(self, x, steps):
+        return pd.concat([pd.DataFrame({"frequency": f, "step": steps, "V": f + x.X1}) for f in (1.0, 2.0)])
+
+    def check_stepped_fit(self, architect):
+        mean = architect.get_mean()
+        self.assertEqual(list(mean.columns), ["V"])
+        np.testing.assert_allclose(mean["V"], [1, 2], atol=1e-3)
+        np.testing.assert_allclose(architect.get_total_sobol_indices()["X1"]["V"], 1)
+
+    def test_ascending_steps_match_the_input_rows(self):
+        architect = PCArchitect(self.uniform)
+        x = architect.experimental_designer.get_lhs_design_pandas(50)
+        architect.compute_pc_expansion(x, self.stepped_outputs(x, np.arange(1, 51)))
+        self.check_stepped_fit(architect)
+
+    def test_shuffled_rows_are_matched_by_step(self):
         architect = PCArchitect(self.uniform)
         x = architect.experimental_designer.get_lhs_design_pandas(50)
         steps = np.arange(1, 51)
-        y = pd.concat([pd.DataFrame({"frequency": f, "step": steps, "V": f + x.X1}) for f in (1.0, 2.0)])
-        architect.compute_pc_expansion(x, y.sample(frac=1, random_state=0))
-        mean = architect.get_mean()
-        self.assertEqual(list(mean.columns), ["V"])
-        np.testing.assert_allclose(mean["V"], [1, 2])
-        np.testing.assert_allclose(architect.get_total_sobol_indices()["X1"]["V"], 1)
+        y = self.stepped_outputs(x, steps)
+        for seed in range(4):
+            with self.subTest(seed=seed):
+                architect.compute_pc_expansion(x.assign(step=steps).sample(frac=1, random_state=seed + 10),
+                                               y.sample(frac=1, random_state=seed))
+                self.check_stepped_fit(architect)
+
+    def test_steps_that_cannot_be_matched_are_rejected(self):
+        architect = PCArchitect(self.uniform)
+        x = architect.experimental_designer.get_lhs_design_pandas(50)
+        steps = np.arange(1, 51)
+        y = self.stepped_outputs(x, steps)
+        cases = {
+            "descending steps": (x, self.stepped_outputs(x, steps[::-1])),
+            "missing step": (x, y[y.step != 7]),
+            "different steps": (x.assign(step=steps + 1), y),
+            "duplicate step": (x.assign(step=1), y),
+            "steps only in the inputs": (x.assign(step=steps), y.drop(columns="step")),
+        }
+        for name, (inputs, outputs) in cases.items():
+            with self.subTest(name), self.assertRaises(ValueError):
+                architect.compute_pc_expansion(inputs, outputs)
 
     def test_input_column_order_does_not_matter(self):
         architect = PCArchitect(self.uniform)
@@ -83,6 +114,12 @@ class PolynomialChaosTests(unittest.TestCase):
         interval = self.fit(self.uniform, lambda x: x.X1 ** 2).get_confidence_interval(95)
         self.assertAlmostEqual(interval["lower"]["V"][0], 0.025 ** 2, delta=0.001)
         self.assertAlmostEqual(interval["upper"]["V"][0], 0.975 ** 2, delta=0.01)
+
+    def test_confidence_interval_uses_the_inputs_of_the_expansion(self):
+        fitted = self.fit({"X": variable("uniform", min=10, max=20)}, lambda x: x.X)
+        interval = PCArchitect(self.uniform).get_confidence_interval(95, fitted.pc_expansion)
+        self.assertAlmostEqual(interval["lower"]["V"][0], 10.25, delta=0.1)
+        self.assertAlmostEqual(interval["upper"]["V"][0], 19.75, delta=0.1)
 
 
 if __name__ == '__main__':
