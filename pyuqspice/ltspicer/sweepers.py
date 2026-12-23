@@ -128,7 +128,10 @@ class NGSpiceSweeper(Sweeper):
         lines += [".control", "unset appendwrite"]
         for number, row in enumerate(input_samples.itertuples(index=False, name=None), start=1):
             lines += [f"alterparam {name} = {self._number(value)}" for name, value in zip(input_samples, row)]
-            lines += ["reset",
+            # The same line as in the log of LTspice, so that the results of .meas can be assigned to the samples
+            lines += ["echo .step " + " ".join(f"{name}={self._number(value)}"
+                                               for name, value in zip(input_samples, row)),
+                      "reset",
                       "run",
                       "if $sim_status <> 0",
                       f"echo Error: the simulation of sample {number} failed",

@@ -1,0 +1,100 @@
+LTspice 26.0.2 for MacOS
+Circuit: /private/tmp/rc_measurements.cir
+Start Time: Wed Dec 23 14:57:16 2026
+
+.step r=1000
+solver = Normal
+Maximum thread count: 16
+tnom = 27
+temp = 27
+method = trap
+.OP point found by inspection.
+.OP point found by inspection.
+
+.step r=2000
+.OP point found by inspection.
+.OP point found by inspection.
+
+.step r=5000
+.OP point found by inspection.
+.OP point found by inspection.
+Total elapsed time: 0.155 seconds.
+
+Files loaded:
+/private/tmp/rc_measurements.cir
+
+Fourier components of V(out)
+step 1
+N-Period=1
+DC component:-6.49777e-10
+
+Harmonic	Frequency	 Fourier 	Normalized	 Phase  	Normalized
+ Number 	  [Hz]   	Component	 Component	[degree]	Phase [deg]
+    1   	 1.000e+03	 8.467e-01	 1.000e+00	  122.14°	    0.00°
+    2   	 2.000e+03	 1.172e-09	 1.384e-09	  167.92°	   45.78°
+    3   	 3.000e+03	 9.593e-10	 1.133e-09	 -158.40°	 -280.55°
+    4   	 4.000e+03	 8.439e-10	 9.967e-10	  144.51°	   22.36°
+    5   	 5.000e+03	 1.419e-09	 1.676e-09	   56.10°	  -66.04°
+    6   	 6.000e+03	 7.357e-10	 8.688e-10	   83.95°	  -38.19°
+    7   	 7.000e+03	 8.462e-10	 9.993e-10	  -29.83°	 -151.97°
+    8   	 8.000e+03	 1.502e-09	 1.774e-09	   40.16°	  -81.98°
+    9   	 9.000e+03	 3.328e-09	 3.930e-09	    9.70°	 -112.44°
+Partial Harmonic Distortion: 0.000001%
+Total Harmonic Distortion:   0.000000%
+
+step 2
+N-Period=1
+DC component:-7.0622e-10
+
+Harmonic	Frequency	 Fourier 	Normalized	 Phase  	Normalized
+ Number 	  [Hz]   	Component	 Component	[degree]	Phase [deg]
+    1   	 1.000e+03	 6.227e-01	 1.000e+00	  141.49°	    0.00°
+    2   	 2.000e+03	 1.254e-09	 2.013e-09	  173.84°	   32.35°
+    3   	 3.000e+03	 1.501e-09	 2.411e-09	  143.67°	    2.18°
+    4   	 4.000e+03	 7.976e-10	 1.281e-09	  160.37°	   18.88°
+    5   	 5.000e+03	 8.953e-10	 1.438e-09	  130.15°	  -11.34°
+    6   	 6.000e+03	 4.049e-10	 6.503e-10	   79.45°	  -62.04°
+    7   	 7.000e+03	 7.989e-10	 1.283e-09	   48.65°	  -92.84°
+    8   	 8.000e+03	 1.336e-09	 2.146e-09	   23.06°	 -118.43°
+    9   	 9.000e+03	 8.744e-10	 1.404e-09	   15.93°	 -125.56°
+Partial Harmonic Distortion: 0.000000%
+Total Harmonic Distortion:   0.000632%
+
+step 3
+N-Period=1
+DC component:1.44952e-09
+
+Harmonic	Frequency	 Fourier 	Normalized	 Phase  	Normalized
+ Number 	  [Hz]   	Component	 Component	[degree]	Phase [deg]
+    1   	 1.000e+03	 3.033e-01	 1.000e+00	  162.34°	    0.00°
+    2   	 2.000e+03	 9.310e-10	 3.069e-09	  148.94°	  -13.40°
+    3   	 3.000e+03	 7.149e-10	 2.357e-09	  108.06°	  -54.28°
+    4   	 4.000e+03	 6.665e-10	 2.198e-09	  162.90°	    0.55°
+    5   	 5.000e+03	 1.342e-10	 4.426e-10	 -165.18°	 -327.52°
+    6   	 6.000e+03	 2.548e-10	 8.402e-10	   47.58°	 -114.76°
+    7   	 7.000e+03	 1.952e-10	 6.436e-10	   -5.18°	 -167.53°
+    8   	 8.000e+03	 1.001e-09	 3.300e-09	   25.52°	 -136.82°
+    9   	 9.000e+03	 1.001e-09	 3.300e-09	   10.69°	 -151.66°
+Partial Harmonic Distortion: 0.000001%
+Total Harmonic Distortion:   0.001182%
+
+
+Measurement: vmax
+  step	MAX(V(out))	FROM	TO
+     1	0.86223256588	0	0.01
+     2	0.693509638309	0	0.01
+     3	0.42299413681	0	0.01
+
+Measurement: vavg
+  step	AVG(V(out) )	FROM	TO
+     1	-1.29977790309e-10	0.005	0.01
+     2	-1.41273802525e-10	0.005	0.01
+     3	1.31203952674e-06	0.005	0.01
+
+Measurement: tcross
+  step	V(out)=0.1 
+     1	0.00110812239988
+     2	0.0011683274628
+     3	0.00124118243467
+Measurement "never" FAIL'ed
+

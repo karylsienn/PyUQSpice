@@ -10,13 +10,15 @@ from __future__ import annotations
 
 import contextlib
 import os
+import re
 import subprocess
 import sys
 import tempfile
 from typing import Dict, Iterator, List, NamedTuple, Optional, Type
 
+from .logfile import FourierAnalysisReader, MeasurementReader
 from .pathfinder import LTPathFinder, find_executable
-from .readers import RawReader
+from .readers import NetlistReader, RawReader
 
 
 class SimulationError(RuntimeError):
@@ -31,6 +33,19 @@ class SimulationResult(NamedTuple):
     def read(self, analysis: str | int | None = None, memmap: bool = False) -> RawReader:
         """Opens the raw file. The parameters are described in `RawReader`."""
         return RawReader(self.raw_path, analysis=analysis, memmap=memmap)
+
+    def read_measurements(self) -> MeasurementReader:
+        """Opens the log file to get the results of `.meas`."""
+        return MeasurementReader(self._existing_log())
+
+    def read_fourier(self) -> FourierAnalysisReader:
+        """Opens the log file to get the results of `.four`."""
+        return FourierAnalysisReader(self._existing_log())
+
+    def _existing_log(self):
+        if self.log_path is None:
+            raise FileNotFoundError("The simulator did not create a log file.")
+        return self.log_path
 
 
 class SpiceRunner:
@@ -52,7 +67,7 @@ class SpiceRunner:
     def _find(cls, path) -> str:
         raise NotImplementedError
 
-    def _command(self, file: str, raw: str, log: str, ascii: bool) -> List[str]:
+    def _command(self, folder: str, file: str, raw: str, log: str, ascii: bool) -> List[str]:
         """The command, to be run in the folder of the simulated file."""
         raise NotImplementedError
 
@@ -96,7 +111,7 @@ class SpiceRunner:
             if os.path.exists(path):
                 os.remove(path)
         with self._environment(folder, ascii) as env:
-            process = subprocess.run(self._command(file, raw, log, ascii), cwd=folder, env=env, timeout=timeout,
+            process = subprocess.run(self._command(folder, file, raw, log, ascii), cwd=folder, env=env, timeout=timeout,
                                      stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         if process.returncode != 0:
             reason = f"finished with the error code {process.returncode}"
@@ -133,7 +148,7 @@ class LTSpiceRunner(SpiceRunner):
     def _find(cls, path):
         return LTPathFinder.find_exe_ltspice_path(path)
 
-    def _command(self, file, raw, log, ascii):
+    def _command(self, folder, file, raw, log, ascii):
         return LTPathFinder.launch_command(self._path) + (['-ascii'] if ascii else []) + ['-b', file]
 
 
@@ -141,8 +156,8 @@ class NGSpiceRunner(SpiceRunner):
     """
     NGSpiceRunner is an interface to the executable of NGSpice.
 
-    NGSpice does not evaluate `.meas` and `.four` when it writes a raw file, unless the netlist has
-    a `.control` section with `run` (`NGSpiceSweeper` adds one).
+    NGSpice does not evaluate `.meas` and `.four` when the runner asks it for a raw file. To get the results of
+    `.meas`, add a `.control` section with `run` and `write <name of the netlist>.raw`, as `NGSpiceSweeper` does.
 
     Parameters
     ----------
@@ -168,9 +183,17 @@ class NGSpiceRunner(SpiceRunner):
                                 r'C:\Program Files\ngspice\bin\ngspice_con.exe',
                                 '/opt/homebrew/bin/ngspice', '/usr/local/bin/ngspice'))
 
-    def _command(self, file, raw, log, ascii):
+    def _command(self, folder, file, raw, log, ascii):
         dialect = ['-D', f'ngbehavior={self._compatibility}'] if self._compatibility else []
-        return [self._path, *dialect, '-b', '-r', raw, '-o', log, file]
+        # With the option -r NGSpice skips .meas, also those in a .control section
+        output = [] if self._writes(os.path.join(folder, file), raw) else ['-r', raw]
+        return [self._path, *dialect, '-b', *output, '-o', log, file]
+
+    @staticmethod
+    def _writes(netlist_path, raw):
+        """Does the netlist write the raw file by itself, as the one of `NGSpiceSweeper`?"""
+        return any(re.match(rf'\s*write\s+{re.escape(raw)}(\s|$)', line, re.IGNORECASE)
+                   for line in NetlistReader.read(netlist_path))
 
     @contextlib.contextmanager
     def _environment(self, folder, ascii):
@@ -208,7 +231,7 @@ class XyceRunner(SpiceRunner):
                                (r'C:\Program Files\Xyce*\bin\Xyce.exe',
                                 '/usr/local/Xyce*/bin/Xyce', '/usr/local/bin/Xyce'))
 
-    def _command(self, file, raw, log, ascii):
+    def _command(self, folder, file, raw, log, ascii):
         return [self._path, '-l', log, '-r', raw] + (['-a'] if ascii else []) + [file]
 
 
@@ -229,7 +252,7 @@ class QSpiceRunner(SpiceRunner):
         return find_executable(cls.name, path, cls.env_variable, ('QSPICE64',),
                                [os.path.join(folder, 'QSPICE64.exe') for folder in folders + ['~/QSPICE']])
 
-    def _command(self, file, raw, log, ascii):
+    def _command(self, folder, file, raw, log, ascii):
         launcher = [] if sys.platform == 'win32' else ['wine']
         return launcher + [self._path] + (['-ASCII'] if ascii else []) + ['-o', log, '-r', raw, file]
 
