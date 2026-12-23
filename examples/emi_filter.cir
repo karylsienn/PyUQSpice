@@ -1,0 +1,13 @@
+* EMI filter: 47 uH choke and 100 nF capacitor with their parasitics, 50 ohm source and receiver
+.param Lf=47u Cw=20p Cf=100n ESL=15n
+V1 src 0 AC 2
+RS src in 50
+L1 in out {Lf}
+C1 in out {Cw}
+R1 in out 5k
+C2 out n1 {Cf}
+L2 n1 n2 {ESL}
+R2 n2 0 0.1
+RL out 0 50
+.ac dec 50 150k 30Meg
+.end
