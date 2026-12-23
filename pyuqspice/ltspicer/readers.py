@@ -10,6 +10,7 @@ from typing import List, Tuple
 import numpy as np
 import pandas as pd
 
+from .logfile import FourierAnalysisReader, LogReader, MeasurementReader  # noqa: F401
 from .rawfile import ENC_UTF8, ENC_UTF16LE, analysis_from_plotname, read_plots
 
 ENC_LATIN1 = 'latin-1'
@@ -563,30 +564,6 @@ class RawReader(LTSpiceReader):
         return any(re.match('complex', line, re.IGNORECASE) for line in self.header['Flags'])
 
 
-class LogReader(LTSpiceReader):
-
-    def __init__(self, log_path) -> None:
-        self.log_path = log_path
-
-
-class MeasurementReader(LogReader):
-
-    def __init__(self, log_path) -> None:
-        self.super().__init__(log_path)
-
-    def get_pandas(self):
-        pass
-
-
-class FourierAnalysisReader(LogReader):
-
-    def __init__(self, log_path) -> None:
-        self.super().__init__(log_path)
-
-    def get_pandas(self):
-        pass
-
-
 def parse_and_save(
         objstr: str,
         infile: str,
@@ -607,20 +584,19 @@ def parse_and_save(
 
         # Get the resulting dataframe.
         data = reader.get_pandas(columns=columns, steps=steps, interpolated=interpolated, **rest)
-
-        # Store the dataframe in a file
-        if len(outfile) == 0:
-            outfile = re.sub(r"\.q?raw$", ".csv", infile)
-        data.to_csv(outfile, index=False)
-        print("Saved.")
-
     elif objstr == "MeasurementReader" and re.search(r"\.log$", infile):
-        pass
+        data = MeasurementReader(infile).get_pandas()
     elif objstr == "FourierAnalysisReader" and re.search(r"\.log$", infile):
-        pass
+        data = FourierAnalysisReader(infile).get_pandas()
     else:
         raise ValueError("""Reader must be one of: RawReader, MeasurementReader, FourierAnalysisReader.
                             Make sure that the .log and .raw files match the reader.""")
+
+    # Store the dataframe in a file
+    if len(outfile) == 0:
+        outfile = os.path.splitext(infile)[0] + ".csv"
+    data.to_csv(outfile, index=False)
+    print("Saved.")
 
 
 if __name__ == "__main__":
