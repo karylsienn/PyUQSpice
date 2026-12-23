@@ -86,14 +86,18 @@ class RawPlot(NamedTuple):
 
     @property
     def x(self) -> np.ndarray:
-        """A real, contiguous copy of the x-axis (point numbers if there is no x-axis)."""
+        """The real x-axis (point numbers if there is no x-axis).
+
+        A view of the stored values, except for transient analyses, where the time has to be
+        computed.
+        """
         if self.x_raw is None:
             return np.arange(len(self.data), dtype=float)
         if self.analysis == 'transient':
             # LTspice marks the points added by its compression with a negative time.
             return np.abs(self.x_raw)
         # Only the real part is meaningful. NGSpice leaves garbage in the imaginary one.
-        return np.array(self.x_raw.real, dtype=float)
+        return np.asarray(self.x_raw.real, dtype=float)
 
     @property
     def signature(self):

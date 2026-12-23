@@ -251,6 +251,15 @@ class NGSpiceFileTests(unittest.TestCase):
         expected = 0.5 / (1 + 2j * np.pi * reader.get_x() * 500 * 100e-9)
         np.testing.assert_allclose(reader.get_trace("v(out)"), expected, rtol=1e-6)
 
+    def test_x_axis_is_not_copied(self):
+        for memmap in (False, True):
+            for analysis in ("ac", "dc", "noise"):
+                with self.subTest(analysis=analysis, memmap=memmap):
+                    reader = RawReader(NGSPICE_RAW, analysis=analysis, memmap=memmap)
+                    stored = reader._plots[0].x_raw
+                    self.assertTrue(np.shares_memory(reader.get_x(), stored))
+                    self.assertFalse(reader.get_x().flags.writeable)
+
     def test_noise(self):
         # Thermal noise of 500 Ohm, sqrt(4kTR), at low frequency
         noise = self.read("noise").get_trace("onoise_spectrum")[0]

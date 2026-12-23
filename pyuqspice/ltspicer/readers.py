@@ -223,7 +223,11 @@ class RawReader(LTSpiceReader):
         return self._data[self._step_slice(step), idx]
 
     def get_x(self, step: int | None = None) -> np.ndarray:
-        """Returns the x-axis (time, frequency or the swept value) as a read-only view.
+        """Returns the x-axis (time, frequency or the swept value) as a read-only array.
+
+        It is a view into the file contents if these hold the axis as it is. The time of a
+        transient analysis (its sign is removed) and the axis of steps stored in several
+        sections are copied once, when the file is read.
 
         For analyses without an x-axis, such as `.op`, these are the point numbers.
         """
