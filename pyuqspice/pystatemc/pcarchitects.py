@@ -231,6 +231,11 @@ class PCArchitect:
         if 'step' in output_samples.columns:
             input_samples = self._match_steps(input_samples, input_steps, output_samples['step'])
             sort_columns = ['step'] + [name for name in ('time', 'frequency') if name in output_samples.columns]
+            # Every time or frequency point needs each step exactly once.
+            n_points = output_samples[sort_columns[1]].nunique() if len(sort_columns) > 1 else 1
+            if output_samples.duplicated(sort_columns).any() or len(output_samples) != n_points * len(input_samples):
+                raise ValueError("Every step has to appear exactly once at each time or frequency point. "
+                                 "Interpolate transient results to common time points first.")
             output_samples = output_samples.sort_values(sort_columns, kind='stable').drop(columns='step')
         elif input_steps is not None:
             raise ValueError("The input samples have a column 'step', but the output samples do not.")

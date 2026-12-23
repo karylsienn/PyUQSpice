@@ -95,6 +95,9 @@ class PolynomialChaosTests(unittest.TestCase):
         cases = {
             "descending steps": (x, self.stepped_outputs(x, steps[::-1])),
             "missing step": (x, y[y.step != 7]),
+            "step missing at one frequency": (x, y[(y.step != 7) | (y.frequency != 1)]),
+            "step repeated at one frequency": (x.assign(step=steps),
+                                               y.assign(step=y.step.mask((y.step == 7) & (y.frequency == 1), 6))),
             "different steps": (x.assign(step=steps + 1), y),
             "duplicate step": (x.assign(step=1), y),
             "steps only in the inputs": (x.assign(step=steps), y.drop(columns="step")),
