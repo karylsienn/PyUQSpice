@@ -1,35 +1,89 @@
-from pyuqspice.pystatemc.pcarchitects import PCArchitect 
 import unittest
 
-class TestPC(unittest.TestCase):
+import numpy as np
+import openturns as ot
+import pandas as pd
 
-    def test_get_exerimental_design(self):
-        variables_dict = {
-            "X1": {
-                "distribution": "normal",
-                "parameters": {
-                    "mu": 432,
-                    "var": 10
-                }
-            },
-            "X2": {
-                "distribution": "uniform",
-                "parameters": {
-                    "min": 10,
-                    "max": 20
-                }
-            }
-        }
-
-        N = 20
-
-        pcarchitect = PCArchitect(variables_dict)
-        return True
-
-    def test_dummy(self):
-        pass
+from pyuqspice.pystatemc.pcarchitects import ExperimentalDesigner, PCArchitect
 
 
+def variable(distribution, **parameters):
+    return {"distribution": distribution, "parameters": parameters}
 
-if __name__=='__main__':
+
+class InputDistributionTests(unittest.TestCase):
+
+    def marginal(self, distribution, **parameters):
+        designer = ExperimentalDesigner({"X": variable(distribution, **parameters)})
+        return designer.distribution.getMarginal(0)
+
+    def test_normal_var_is_a_variance(self):
+        self.assertAlmostEqual(self.marginal("normal", mu=1, var=4).getStandardDeviation()[0], 2)
+
+    def test_normal_sd_is_a_standard_deviation(self):
+        self.assertAlmostEqual(self.marginal("normal", mu=1, sd=4).getStandardDeviation()[0], 4)
+
+    def test_normal_needs_exactly_one_spread(self):
+        for spread in ({}, {"sd": 2, "var": 4}):
+            with self.subTest(spread), self.assertRaises(ValueError):
+                self.marginal("normal", mu=1, **spread)
+
+    def test_beta(self):
+        self.assertAlmostEqual(self.marginal("beta", a=2, b=3).getMean()[0], 0.4)
+        self.assertAlmostEqual(self.marginal("beta", a=2, b=3, min=10, max=20).getMean()[0], 14)
+
+
+class PolynomialChaosTests(unittest.TestCase):
+
+    def setUp(self):
+        ot.RandomGenerator.SetSeed(0)
+        self.uniform = {name: variable("uniform", min=-1, max=1) for name in ("X1", "X2")}
+
+    def fit(self, variables, function, n=200, **kwargs):
+        architect = PCArchitect(variables, **kwargs)
+        x = architect.experimental_designer.get_lhs_design_pandas(n)
+        architect.compute_pc_expansion(x, pd.DataFrame({"V": function(x)}))
+        return architect
+
+    def test_interactions_are_found_by_default(self):
+        # The product carries 1/4 of the variance, X1 alone the other 3/4.
+        architect = self.fit(self.uniform, lambda x: x.X1 * x.X2 + x.X1)
+        sobol = architect.get_total_sobol_indices()
+        self.assertAlmostEqual(sobol["X1"]["V"][0], 1.0)
+        self.assertAlmostEqual(sobol["X2"]["V"][0], 0.25)
+
+    def test_q_can_drop_interactions(self):
+        architect = self.fit(self.uniform, lambda x: x.X1 * x.X2 + x.X1, q=0.5)
+        self.assertLess(architect.get_total_sobol_indices()["X2"]["V"][0], 0.05)
+
+    def test_one_value_per_simulation(self):
+        architect = self.fit(self.uniform, lambda x: 3 + x.X1)
+        self.assertEqual(len(architect.pc_expansion), 1)
+        self.assertAlmostEqual(architect.get_mean()["V"][0], 3)
+
+    def test_frequency_and_step_columns(self):
+        architect = PCArchitect(self.uniform)
+        x = architect.experimental_designer.get_lhs_design_pandas(50)
+        steps = np.arange(1, 51)
+        y = pd.concat([pd.DataFrame({"frequency": f, "step": steps, "V": f + x.X1}) for f in (1.0, 2.0)])
+        architect.compute_pc_expansion(x, y.sample(frac=1, random_state=0))
+        mean = architect.get_mean()
+        self.assertEqual(list(mean.columns), ["V"])
+        np.testing.assert_allclose(mean["V"], [1, 2])
+        np.testing.assert_allclose(architect.get_total_sobol_indices()["X1"]["V"], 1)
+
+    def test_input_column_order_does_not_matter(self):
+        architect = PCArchitect(self.uniform)
+        x = architect.experimental_designer.get_lhs_design_pandas(50)
+        architect.compute_pc_expansion(x[["X2", "X1"]], pd.DataFrame({"V": x.X1}))
+        self.assertAlmostEqual(architect.get_total_sobol_indices()["X1"]["V"][0], 1)
+
+    def test_confidence_interval_of_skewed_output(self):
+        # X1**2 lies in [0, 1], with percentiles p**2.
+        interval = self.fit(self.uniform, lambda x: x.X1 ** 2).get_confidence_interval(95)
+        self.assertAlmostEqual(interval["lower"]["V"][0], 0.025 ** 2, delta=0.001)
+        self.assertAlmostEqual(interval["upper"]["V"][0], 0.975 ** 2, delta=0.01)
+
+
+if __name__ == '__main__':
     unittest.main()
