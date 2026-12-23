@@ -8,7 +8,8 @@
 | QSPICE (Windows, or wine) | `QSpiceRunner` | `QSPICE_PATH` | write `.step` in the netlist |
 
 The automatic checks run NGSpice (Windows, macOS, Linux) and Xyce (Linux) and compare the results with
-hand calculations. Reading is also tested with real files of LTspice. QSPICE support follows the
+hand calculations. LTspice 26 has been tested in the same way on macOS, but not by the
+automatic checks, and older LTspice files are read in the tests. Starting LTspice on Windows has not been tried yet. QSPICE support follows the
 published descriptions and has not been tried with the simulator itself yet.
 
 The same tests run LTspice and QSPICE where these are installed: `python -m pytest pyuqspice/tests/simulators_test.py`.
