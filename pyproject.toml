@@ -33,7 +33,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-uq = ["openturns>=1.19"]
+uq = ["openturns>=1.21"]
 dev = ["pytest>=7"]
 
 [project.urls]

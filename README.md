@@ -9,22 +9,19 @@ The library `pystatemc` is an interface for creating a Polynomial Chaos analysis
 
 ## Installation
 
-PyUQSpice is not on PyPI yet. Install it from a clone of this repository:
+```bash
+# The SPICE part only (ltspicer)
+pip install pyuqspice
+
+# With the uncertainty analyses (pystatemc), which need OpenTURNS
+pip install "pyuqspice[uq]"
+```
+
+For development, install a clone in editable mode and run the tests from its root:
 
 ```bash
 git clone https://github.com/karylsienn/PyUQSpice
 cd PyUQSpice
-
-# The SPICE part only (ltspicer)
-pip install .
-
-# With the uncertainty analyses (pystatemc), which need OpenTURNS
-pip install ".[uq]"
-```
-
-For development, install it in editable mode and run the tests from the repository root:
-
-```bash
 pip install -e ".[uq,dev]"
 pytest
 ```
@@ -64,4 +61,4 @@ PyUQSpice needs Python 3.11 or later. These are installed automatically:
 
 - numpy
 - pandas
-- openturns, only with the `uq` extra
+- openturns 1.21 or later, only with the `uq` extra
