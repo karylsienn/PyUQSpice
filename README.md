@@ -3,6 +3,7 @@
 Tools for uncertainty quantification and LTSpice.
 
 The `ltspicer` library provides an interface to LTSpice. This means it is possible to create netlists, run LTSpice, and read the data from an LTSpice simulation. 
+It also works with NGSpice, Xyce and QSPICE, see the [guide](https://github.com/karylsienn/PyUQSpice/blob/main/docs/ltspicer.md).
 The library `pystatemc` is an interface for creating a Polynomial Chaos analysis, including sensitivity analysis. This library is for further development.
 
 
