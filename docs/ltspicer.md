@@ -7,8 +7,11 @@
 | Xyce | `XyceRunner` | `XYCE_PATH` | write `.STEP` in the netlist |
 | QSPICE (Windows, or wine) | `QSpiceRunner` | `QSPICE_PATH` | write `.step` in the netlist |
 
-LTspice files and NGSpice (version 42) have been tested. Support for Xyce follows its source code, and
-QSPICE the published descriptions; neither has been tried with the simulator itself yet.
+The automatic checks run NGSpice (Windows, macOS, Linux) and Xyce (Linux) and compare the results with
+hand calculations. Reading is also tested with real files of LTspice. QSPICE support follows the
+published descriptions and has not been tried with the simulator itself yet.
+
+The same tests run LTspice and QSPICE where these are installed: `python -m pytest pyuqspice/tests/simulators_test.py`.
 
 The executable is searched for in `PATH` and in the usual folders. Otherwise, give its path to
 the runner or set the variable from the table.
@@ -41,6 +44,9 @@ Names of variables ignore upper and lower case, so `V(out)` also finds the `v(ou
 | `.disto` | `disto2`, `disto3` | `frequency` |
 | `.sp` | `sp` | `frequency` |
 | `fft` of NGSpice | `fft` | `frequency` |
+
+In raw files of Xyce, `.op` is called `dc`, and `.noise` contains the results of the `.ac` analysis and no noise.
+A stepped `.ac` also stores the operating points, so choose it with `analysis="ac"`.
 
 Results of `.meas` and `.four` are in the log file and not in the raw file. They are not read yet.
 
