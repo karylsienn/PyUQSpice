@@ -111,7 +111,9 @@ class PCArchitect:
                                 pc_expansion: Tuple[ot.metamodel.FunctionalChaosResult] | None = None,
                                 n_samples: int = 10000) -> Dict[str, pd.DataFrame]:
         """
-        Returns the central interval that holds `level` percent (68, 95 or 99.7) of the outputs.
+        Returns the central interval that holds `level` percent of the outputs.
+
+        Any `level` between 0 and 100 is possible. The lower bound for 90 is the 5 % point, the upper one the 95 % point.
 
         The bounds are percentiles of `n_samples` evaluations of each expansion, so they also hold for
         skewed outputs. Every expansion is evaluated on the same input samples.
@@ -127,7 +129,8 @@ class PCArchitect:
     def _get_confidence_interval(pc_expansion: Tuple[ot.metamodel.FunctionalChaosResult],
                                  level: float,
                                  n_samples: int) -> Dict[str, pd.DataFrame]:
-        assert level in (68.0, 95.0, 99.7)
+        if not 0 < level < 100:
+            raise ValueError(f"The confidence level is in percent and must be between 0 and 100, but it is {level:g}.")
         tail = (100.0 - level) / 2
         # The expansions may come from another architect, so use the inputs they were fitted for.
         samples = pc_expansion[0].getDistribution().getSample(n_samples)

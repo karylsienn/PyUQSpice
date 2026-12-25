@@ -495,16 +495,16 @@ class LTSpiceTests(RealSimulator, TemporaryFolderTest):
 
     def test_sweep(self):
         samples = pd.DataFrame({"r": [1e3, 2e3, 5e3]})
-        netlist = textwrap.dedent(self.NETLIST) + ".ac dec 5 10 1meg\n.backanno\n.end\n"
-        path = self.write("sweep.net", netlist)
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            Sweeper().add_sweep(path, samples)
-        reader = get_runner("ltspice").run(path, timeout=self.timeout).read("ac")
-        self.assertEqual(len(reader.get_steps()), 3)
-        for step, r in enumerate(samples["r"], start=1):
-            np.testing.assert_allclose(reader.get_trace("V(out)", step),
-                                       self.expected_ac(reader.get_x(step), r), rtol=1e-4)
+        for nominal in ("", ".param r=1k\n", ".param unused=1 r=1k\n"):
+            with self.subTest(nominal):
+                netlist = textwrap.dedent(self.NETLIST) + nominal + ".ac dec 5 10 1meg\n.backanno\n.end\n"
+                path = self.write("sweep.net", netlist)
+                Sweeper().add_sweep(path, samples)
+                reader = get_runner("ltspice").run(path, timeout=self.timeout).read("ac")
+                self.assertEqual(len(reader.get_steps()), 3)
+                for step, r in enumerate(samples["r"], start=1):
+                    np.testing.assert_allclose(reader.get_trace("V(out)", step),
+                                               self.expected_ac(reader.get_x(step), r), rtol=1e-4)
 
 
 @unittest.skipUnless(is_installed("ngspice"), "NGSpice is not installed")
