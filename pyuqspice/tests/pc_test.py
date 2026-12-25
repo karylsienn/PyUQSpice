@@ -1,10 +1,11 @@
 import unittest
+import warnings
 
 import numpy as np
 import openturns as ot
 import pandas as pd
 
-from pyuqspice.pystatemc.pcarchitects import ExperimentalDesigner, PCArchitect
+from pyuqspice.pystatemc.pcarchitects import ExperimentalDesigner, PCArchitect, PoorFitWarning
 
 
 def variable(distribution, **parameters):
@@ -68,7 +69,8 @@ class PolynomialChaosTests(unittest.TestCase):
         self.assertAlmostEqual(sobol["X2"]["V"][0], 0.25)
 
     def test_q_can_drop_interactions(self):
-        architect = self.fit(self.uniform, lambda x: x.X1 * x.X2 + x.X1, q=0.5)
+        with self.assertWarns(PoorFitWarning):
+            architect = self.fit(self.uniform, lambda x: x.X1 * x.X2 + x.X1, q=0.5)
         self.assertLess(architect.get_total_sobol_indices()["X2"]["V"][0], 0.05)
 
     def test_one_value_per_simulation(self):
@@ -149,6 +151,71 @@ class PolynomialChaosTests(unittest.TestCase):
         interval = PCArchitect(self.uniform).get_confidence_interval(95, fitted.pc_expansion)
         self.assertAlmostEqual(interval["lower"]["V"][0], 10.25, delta=0.1)
         self.assertAlmostEqual(interval["upper"]["V"][0], 19.75, delta=0.1)
+
+
+class FitQualityTests(unittest.TestCase):
+
+    def setUp(self):
+        ot.RandomGenerator.SetSeed(0)
+        self.architect = PCArchitect({"L": variable("uniform", min=10.5e-9, max=19.5e-9),
+                                      "C": variable("uniform", min=90e-9, max=110e-9)})
+        self.x = self.architect.experimental_designer.get_lhs_design_pandas(100)
+
+    def simulate(self, x, frequencies=(1e6, 4.11e6)):
+        """Attenuation of a capacitor with ESR and ESL in dB. It has a sharp resonance near 4.11 MHz."""
+        parts = []
+        for f in frequencies:
+            z = 0.02 + 2j * np.pi * f * x.L + 1 / (2j * np.pi * f * x.C)
+            parts.append(pd.DataFrame({"frequency": f, "step": x.index + 1, "constant": 3.0,
+                                       "A": -20 * np.log10(np.abs(2 * z / (2 * z + 50)))}))
+        return pd.concat(parts)
+
+    def random_inputs(self, n):
+        return pd.DataFrame(np.asarray(self.architect.experimental_designer.distribution.getSample(n)), columns=["L", "C"])
+
+    def test_poor_fit_is_found(self):
+        with self.assertWarnsRegex(PoorFitWarning, "'A' at 1 of 2 points"):
+            self.architect.compute_pc_expansion(self.x, self.simulate(self.x))
+        state = ot.RandomGenerator.GetState().getIndex()
+        quality = self.architect.get_fit_quality()
+        self.assertEqual(ot.RandomGenerator.GetState().getIndex(), state)
+        new = self.random_inputs(5000)
+        actual = self.architect.validate(new, self.simulate(new))
+        for q2 in (quality, actual):
+            self.assertEqual(list(q2.columns), ["constant", "A"])
+            self.assertTrue(q2["constant"].isna().all())
+            self.assertGreater(q2["A"][0], 0.99)
+            self.assertAlmostEqual(q2["A"][1], 0.79, delta=0.06)
+
+    def test_selection_from_many_polynomials_is_not_judged_too_well(self):
+        architect = PCArchitect({f"X{i}": variable("uniform", min=-1, max=1) for i in range(30)})
+        x = architect.experimental_designer.get_lhs_design_pandas(60)
+        noise = np.random.default_rng(1).normal(size=60)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", PoorFitWarning)
+            architect.compute_pc_expansion(x, pd.DataFrame({"noise": noise}), max_total_degree=2)
+        self.assertLess(architect.get_fit_quality()["noise"][0], 0.1)
+
+    def test_good_fit_does_not_warn(self):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            self.architect.compute_pc_expansion(self.x, pd.DataFrame({"y": self.x.L * self.x.C, "constant": 0.0}))
+        self.assertGreater(self.architect.get_fit_quality(5)["y"][0], 0.999)
+
+    def test_wrong_arguments(self):
+        for check in (self.architect.get_fit_quality, lambda: self.architect.validate(self.x, self.x)):
+            with self.assertRaisesRegex(ValueError, "no Polynomial Chaos expansion"):
+                check()
+        outputs = self.simulate(self.x, (1e6, 2e6))
+        self.architect.compute_pc_expansion(self.x, outputs)
+        for n_folds in (1, 101):
+            with self.assertRaisesRegex(ValueError, "number of folds"):
+                self.architect.get_fit_quality(n_folds)
+        for frequencies in ((1e6,), (1e6, 3e6)):
+            with self.assertRaisesRegex(ValueError, "same time or frequency points"):
+                self.architect.validate(self.x, self.simulate(self.x, frequencies))
+        with self.assertRaisesRegex(ValueError, "outputs have to be"):
+            self.architect.validate(self.x, outputs.rename(columns={"A": "B"}))
 
 
 if __name__ == '__main__':

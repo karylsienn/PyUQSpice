@@ -130,7 +130,17 @@ So a choke with a tighter tolerance helps at 1 MHz, but not at 30 MHz, where onl
 The limits of the interval agree with a Monte Carlo analysis of 2000 simulations: the difference is at most 0.5 dB,
 at the resonance, and typically below 0.1 dB. The
 [complete script](https://github.com/karylsienn/PyUQSpice/blob/main/examples/emi_filter.py) also makes this comparison
-and the figure. Check your own circuit in the same way, because sharp resonances can need more samples or a higher `max_total_degree`.
+and the figure.
+
+Sharp resonances and many components can need more samples or another `max_total_degree`. `compute_pc_expansion` warns
+if the fit is poor. For a better estimate of its quality, without new simulations or with some:
+
+```python
+pc.get_fit_quality()                      # Q2 of each output at each frequency, 1 is a perfect fit
+pc.validate(new_samples, new_results)     # the same, from simulations that were not used for the fit
+```
+
+In this example Q2 is at least 0.96, and lowest near the resonance.
 
 With LTspice, use `LTSpiceRunner` and `Sweeper` instead. The sweep then becomes a `.step` command.
 Tolerances can be normal, uniform, beta or gamma distributed, and are assumed to be independent.
