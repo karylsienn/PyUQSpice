@@ -133,6 +133,17 @@ class PolynomialChaosTests(unittest.TestCase):
         self.assertAlmostEqual(interval["lower"]["V"][0], 0.025 ** 2, delta=0.001)
         self.assertAlmostEqual(interval["upper"]["V"][0], 0.975 ** 2, delta=0.01)
 
+    def test_confidence_level(self):
+        architect = self.fit(self.uniform, lambda x: x.X1)
+        for level in (90, "90", 50.0, 99.9):
+            interval = architect.get_confidence_interval(level)
+            # X1 is uniform on [-1, 1]
+            self.assertAlmostEqual(interval["lower"]["V"][0], -float(level) / 100, delta=0.03)
+            self.assertAlmostEqual(interval["upper"]["V"][0], float(level) / 100, delta=0.03)
+        for level in (0, 100, -5, float("nan")):
+            with self.subTest(level), self.assertRaisesRegex(ValueError, "between 0 and 100"):
+                architect.get_confidence_interval(level)
+
     def test_confidence_interval_uses_the_inputs_of_the_expansion(self):
         fitted = self.fit({"X": variable("uniform", min=10, max=20)}, lambda x: x.X)
         interval = PCArchitect(self.uniform).get_confidence_interval(95, fitted.pc_expansion)

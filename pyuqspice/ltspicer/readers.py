@@ -101,11 +101,7 @@ class CircuitReader(InputReader):
         # Assert the file exists.
         if os.path.exists(circuit_path):
             # Parse the file and return a list of strings
-            try:
-                encoding = CircuitReader.guess_encoding(circuit_path)
-            except UnicodeDecodeError as e:
-                raise e
-
+            encoding = CircuitReader.guess_encoding(circuit_path)
             with open(circuit_path, 'r', encoding=encoding, errors='replace') as circuit:
                 circuit_lines = circuit.readlines()
                 circuit_lines = [line.strip("\r\n") for line in circuit_lines]
@@ -118,17 +114,14 @@ class CircuitReader(InputReader):
     @staticmethod
     def guess_encoding(circuit_path):
         with open(circuit_path, 'rb') as netlist:
-            # Guess the encoding
             first_bytes = netlist.read(6)
-            if first_bytes.decode(ENC_UTF16LE) == 'Ver':
-                encoding = ENC_UTF16LE
-            elif first_bytes.decode(ENC_UTF8) == 'Versio':
-                encoding = ENC_UTF8
-            else:
-                raise UnicodeDecodeError(
-                    f"Unknown encoding. Make sure the files are either in {ENC_UTF16LE} or {ENC_UTF8}")
-        netlist.close()
-        return encoding
+        # A schematic starts with the word "Version"
+        if first_bytes == 'Ver'.encode(ENC_UTF16LE):
+            return ENC_UTF16LE
+        if first_bytes == 'Versio'.encode(ENC_UTF8):
+            return ENC_UTF8
+        raise ValueError(f"{circuit_path} does not start like an LTspice schematic. "
+                         f"Make sure that the file is encoded in {ENC_UTF16LE} or {ENC_UTF8}.")
 
 
 class LTSpiceReader:

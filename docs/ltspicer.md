@@ -66,6 +66,13 @@ numbers, also if LTspice writes them in decibels.
 NGSpice skips `.meas` and `.four` when it writes a raw file. With `NGSpiceSweeper` it evaluates `.meas`, but
 `.four` only if it is run without a raw file: `ngspice -b -o filter.log filter.cir`.
 
+## Sweeps with LTspice
+
+`Sweeper().add_sweep("filter.net", samples)` adds a `.step` command with one step for each row of a data frame.
+The columns are the names of parameters. Nominal values of these parameters in the netlist become comments, because
+LTspice needs one definition of each parameter. `Sweeper().clean("filter.net")` removes the sweep and brings the
+nominal values back. Adding a sweep again replaces the earlier one.
+
 ## Sweeps with NGSpice
 
 NGSpice has no `.step`. `NGSpiceSweeper` runs the netlist once for each row of a data frame, and
