@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import warnings
+
 import openturns as ot
 import pandas as pd
 import numpy as np
-from typing import Tuple, Dict
+from typing import Dict, List, Tuple
 
 DISTR_KEY = 'distribution'
 PARAM_KEY = 'parameters'
@@ -28,6 +30,17 @@ DISTRIBUTION_BUILDERS = {
     'GAMMA': lambda p: ot.Gamma(p['alpha'], p['beta']),
 }
 ACCEPTED_DISTRIBUTIONS = list(DISTRIBUTION_BUILDERS)
+
+
+class PoorFitWarning(UserWarning):
+    """A Polynomial Chaos Expansion does not describe the simulations well."""
+
+
+def _q2(errors: np.ndarray, outputs: np.ndarray) -> np.ndarray:
+    """Share of the variance of each output that is predicted, or NaN for an output that does not vary."""
+    variance = outputs.var(axis=0)
+    varies = variance > (1e-9 * np.abs(outputs).max(axis=0)) ** 2
+    return np.where(varies, 1 - np.mean(errors ** 2, axis=0) / np.where(varies, variance, 1), np.nan)
 
 
 class ExperimentalDesigner:
@@ -79,8 +92,13 @@ class PCArchitect:
     At the default degree of 3, q = 0.75 keeps all pairwise products and q = 0.5 keeps no interactions.
     """
 
+    # `compute_pc_expansion` warns if the Q2 of an expansion is below this limit
+    WARN_BELOW_Q2 = 0.9
+
     def __init__(self, variables: dict, q: float = 0.75):
         self.pc_expansion = None
+        self._max_total_degree = None
+        self._points = None  # The times or frequencies of the expansions
         self.experimental_designer = ExperimentalDesigner(variables)
         self.input_dimension = self.experimental_designer.input_dimension
 
@@ -141,6 +159,93 @@ class PCArchitect:
             "lower": pd.DataFrame(bounds[:, 0], columns=output_description),
             "upper": pd.DataFrame(bounds[:, 1], columns=output_description)
         }
+
+    def get_fit_quality(self, n_folds: int = 10) -> pd.DataFrame:
+        """
+        Estimates how well the last expansions predict new simulations, without running any.
+
+        The samples are split into `n_folds` groups. Each group is predicted by an expansion that is fitted to the
+        other groups, so this takes about `n_folds` times as long as `compute_pc_expansion`.
+
+        Returns the Q2 of each output (columns) at each time or frequency point (rows), as `get_mean` does.
+        It is the share of the variance that is predicted: 1 is a perfect fit, and at 0 or below the
+        expansion is no better than the mean. It is NaN where the output does not vary.
+        """
+        if not self.pc_expansion:
+            raise ValueError("There is no Polynomial Chaos expansion to check.")
+        inputs = np.asarray(self.pc_expansion[0].getInputSample())
+        if not 2 <= n_folds <= len(inputs):
+            raise ValueError(f"The number of folds must be between 2 and the number of samples, {len(inputs)}.")
+        # Own random numbers, so that the seed of OpenTURNS is not disturbed
+        fold = np.random.default_rng(0).permutation(len(inputs)) % n_folds
+        rows = []
+        for result in self.pc_expansion:
+            outputs = np.asarray(result.getOutputSample())
+            names = self._output_names(result)
+            errors = np.empty_like(outputs)
+            for i in range(n_folds):
+                left_out = fold == i
+                partial = self._compute_pc_expansion(inputs[~left_out], outputs[~left_out], names,
+                                                     self._max_total_degree)
+                errors[left_out] = np.asarray(partial.getMetaModel()(inputs[left_out])) - outputs[left_out]
+            rows.append(_q2(errors, outputs))
+        return pd.DataFrame(rows, columns=names)
+
+    def validate(self, input_samples: pd.DataFrame, output_samples: pd.DataFrame) -> pd.DataFrame:
+        """
+        Compares the last expansions with simulations that were not used for the fit.
+
+        The samples have the same format as in `compute_pc_expansion`, with the same time or frequency points.
+        They should be drawn from the distribution of the inputs. Returns the Q2 as `get_fit_quality` does.
+        """
+        if not self.pc_expansion:
+            raise ValueError("There is no Polynomial Chaos expansion to check.")
+        input_samples, points, parts = self._align_samples(input_samples, output_samples)
+        names = self._output_names(self.pc_expansion[0])
+        if set(parts[0].columns) != set(names):
+            raise ValueError(f"The outputs have to be the ones of the expansion: {', '.join(names)}.")
+        if ((points is None) != (self._points is None) or len(parts) != len(self.pc_expansion)
+                or points is not None and not np.allclose(points, self._points, rtol=1e-6, atol=0)):
+            raise ValueError("The samples have to be at the same time or frequency points as the expansion.")
+        rows = []
+        for result, part in zip(self.pc_expansion, parts):
+            outputs = part[list(names)].to_numpy()
+            rows.append(_q2(np.asarray(result.getMetaModel()(input_samples.to_numpy())) - outputs, outputs))
+        return pd.DataFrame(rows, columns=names)
+
+    @staticmethod
+    def _output_names(result: ot.FunctionalChaosResult) -> Tuple[str, ...]:
+        return tuple(map(str, result.getOutputSample().getDescription()))
+
+    @staticmethod
+    def _leave_one_out_q2(result: ot.FunctionalChaosResult) -> np.ndarray:
+        """
+        Q2 of each output, if every sample is predicted from the others with the same polynomials.
+
+        This needs no further fits. It is too optimistic when the polynomials were selected from many,
+        because the selection has seen all samples. `get_fit_quality` repeats the selection as well.
+        """
+        outputs = np.asarray(result.getOutputSample())
+        inputs = result.getTransformation()(result.getInputSample())
+        polynomials = np.column_stack([np.asarray(p(inputs))[:, 0] for p in result.getReducedBasis()])
+        coefficients = np.asarray(result.getCoefficients())
+        errors = np.empty_like(outputs)
+        for i in range(outputs.shape[1]):
+            basis = np.linalg.qr(polynomials[:, coefficients[:, i] != 0])[0]
+            residuals = outputs[:, i] - basis @ (basis.T @ outputs[:, i])
+            errors[:, i] = residuals / np.maximum(1 - (basis ** 2).sum(axis=1), 1e-12)
+        return _q2(errors, outputs)
+
+    def _warn_about_poor_fits(self):
+        quality = pd.DataFrame([self._leave_one_out_q2(result) for result in self.pc_expansion],
+                               columns=self._output_names(self.pc_expansion[0]))
+        poor = quality[quality < self.WARN_BELOW_Q2]
+        messages = [f"{name!r}" + (f" at {column.count()} of {len(column)} points" if len(column) > 1 else "")
+                    + f" (lowest Q2: {column.min():.2f})" for name, column in poor.items() if column.count()]
+        if messages:
+            warnings.warn(f"The Polynomial Chaos fit is poor for {', '.join(messages)}. Its mean, intervals and Sobol "
+                          "indices can be wrong. More samples or another `max_total_degree` can help. "
+                          "Check it with `get_fit_quality`.", PoorFitWarning, stacklevel=3)
 
     def get_total_sobol_indices(self,
                                 pc_expansion: Tuple[ot.metamodel.FunctionalChaosResult] | None = None
@@ -221,6 +326,25 @@ class PCArchitect:
         Returns one expansion per time or frequency point, or a tuple with a single expansion when there is
         neither a "time" nor a "frequency" column.
 
+        Warns with a `PoorFitWarning` if a quick estimate of the fit quality is low, see `get_fit_quality`.
+        """
+        input_samples, points, parts = self._align_samples(input_samples, output_samples)
+        self.pc_expansion = tuple(self._compute_pc_expansion(input_samples=np.asarray(input_samples),
+                                                             output_samples=np.asarray(part),
+                                                             output_description=tuple(part.columns),
+                                                             max_total_degree=max_total_degree)
+                                  for part in parts)
+        self._points, self._max_total_degree = points, max_total_degree
+        self._warn_about_poor_fits()
+        return self.pc_expansion
+
+    def _align_samples(self, input_samples: pd.DataFrame, output_samples: pd.DataFrame
+                       ) -> Tuple[pd.DataFrame, np.ndarray | None, List[pd.DataFrame]]:
+        """
+        Checks the samples and brings them into the same order.
+
+        Returns the input samples, the time or frequency points (None if there are none),
+        and the output samples at each of these points.
         """
         input_columns_ed = set(self.experimental_designer.variables.keys())
         if 'step' in input_samples.columns and 'step' not in input_columns_ed:
@@ -251,26 +375,11 @@ class PCArchitect:
         elif 'time' in output_columns or 'frequency' in output_columns:
             x_name = 'time' if 'time' in output_columns else 'frequency'
             output_samples = output_samples.set_index(x_name)
-            unique_indices = output_samples.index.unique()
-            pc_list = [ot.metamodel.FunctionalChaosResult()] * len(unique_indices)
-            for i, t in enumerate(unique_indices):
-                part_df = np.asarray(output_samples.loc[[t]])
-                pc_expansion = self._compute_pc_expansion(input_samples=np.asarray(input_samples),
-                                                          output_samples=np.asarray(part_df),
-                                                          output_description=tuple(output_samples.columns),
-                                                          max_total_degree=max_total_degree)
-                pc_list[i] = pc_expansion
-
-            self.pc_expansion = tuple(pc_list)
-            return tuple(pc_list)
+            points = output_samples.index.unique()
+            return input_samples, points.to_numpy(), [output_samples.loc[[x]] for x in points]
         else:
             # One value per simulation, e.g. from .meas statements.
-            pc_expansion = self._compute_pc_expansion(input_samples=np.asarray(input_samples),
-                                                      output_samples=np.asarray(output_samples),
-                                                      output_description=tuple(output_columns),
-                                                      max_total_degree=max_total_degree)
-            self.pc_expansion = (pc_expansion,)
-            return self.pc_expansion
+            return input_samples, None, [output_samples]
 
     @staticmethod
     def _match_steps(input_samples: pd.DataFrame,

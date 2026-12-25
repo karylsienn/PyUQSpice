@@ -81,6 +81,9 @@ jobs:
         brew install ngspice
         echo "NGSPICE_PATH=$(brew --prefix)/bin/ngspice" >> "$GITHUB_ENV"
     - name: Run the simulators
+      env:
+        # Xyce starts MPI. On some machines of GitHub it finds a network card that it cannot use, and stops.
+        UCX_TLS: self,sm,tcp
       run: python -m pytest -rs pyuqspice/tests/simulators_test.py
 
   basic-install:
