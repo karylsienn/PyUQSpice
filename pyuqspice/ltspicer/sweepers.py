@@ -23,7 +23,7 @@ def _find_insertion_index(netlist: List[str]) -> int:
 
 def _parameter_statements(netlist: List[str]) -> List[List[int]]:
     """Line numbers of each `.param` statement of the main circuit, with its continuation lines."""
-    statements, in_subcircuit, current = [], False, None
+    statements, depth, current = [], 0, None  # Definitions of subcircuits can be nested
     for idx, line in enumerate(netlist):
         line = line.strip().lower()
         if line.startswith('+'):
@@ -32,10 +32,10 @@ def _parameter_statements(netlist: List[str]) -> List[List[int]]:
         elif line and not line.startswith('*'):  # Comments can stand between the continuation lines
             current = None
             if line.startswith('.subckt'):
-                in_subcircuit = True
+                depth += 1
             elif line.startswith('.ends'):
-                in_subcircuit = False
-            elif re.match(r'\.params?\b', line) and not in_subcircuit:
+                depth = max(depth - 1, 0)
+            elif re.match(r'\.params?\b', line) and depth == 0:
                 current = [idx]
                 statements.append(current)
     return statements
@@ -231,18 +231,8 @@ class NGSpiceSweeper(Sweeper):
     @staticmethod
     def _defined_parameters(netlist):
         """Names of parameters defined in the main circuit, in lower case."""
-        names, in_subcircuit, in_param = set(), False, False
-        for line in netlist:
-            line = line.strip().lower()
-            if line.startswith('.subckt'):
-                in_subcircuit = True
-            elif line.startswith('.ends'):
-                in_subcircuit = False
-            if not line.startswith('+'):
-                in_param = line.startswith('.param')
-            if in_param and not in_subcircuit:
-                names.update(re.findall(r'([a-z_]\w*)\s*=(?!=)', line))
-        return names
+        return {name for statement in _parameter_statements(netlist)
+                for name, _ in _split_assignments(netlist, statement)}
 
 
 class ConstAdd:

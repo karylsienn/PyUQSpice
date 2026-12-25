@@ -54,6 +54,7 @@ class NetlistEditingTests(unittest.TestCase):
         step = ".step param Rx list 1 2"
         table = ".param r table(Rx, 1,1,2,2)"
         inside = [".subckt rc a b", ".param r=5", "R1 a b {r}", ".ends"]
+        nested = [".subckt outer a b", *inside, ".param r=6", ".ends outer"]
         cases = {
             "single": ([".param r=1k"], [step, table]),
             "upper case and spaces": ([" .PARAM R = 1k ; nominal, x=3"], [step, table]),
@@ -66,6 +67,7 @@ class NetlistEditingTests(unittest.TestCase):
                 [".param a=1", "+ r=1k", "* a comment", "+ b=2"],
                 ["* a comment", ".param a=1", ".param b=2", step, table]),
             "in a subcircuit": (inside, inside + [step, table]),
+            "in nested subcircuits": (nested + [".param r=1k"], nested + [step, table]),
             "similar name": ([".param r1=1 rr=2 w={r}"], [".param r1=1 rr=2 w={r}", step, table]),
         }
         for name, (lines, expected) in cases.items():
@@ -74,6 +76,12 @@ class NetlistEditingTests(unittest.TestCase):
                 self.assertEqual(self.add(lines, {"r": [1, 2]}), ["* title", *expected, ".end"])
                 self.assertTrue(Sweeper().clean(self.path))
                 self.assertEqual(NetlistReader.read(self.path), lines)
+
+    def test_ngspice_sweep_defines_missing_parameters(self):
+        nested = [".subckt outer a b", ".subckt inner a b", ".ends inner", ".param r=6", ".ends outer"]
+        for lines, added in ((nested, True), (nested + [".param c=1", "+ R = 1k"], False)):
+            lines = self.add(["* title", *lines, ".end"], {"r": [1, 2]}, NGSpiceSweeper())
+            self.assertEqual(".param r=1.0" in lines, added)
 
     def test_repeated_sweep_replaces_the_earlier_one(self):
         lines = ["* title", ".param r=1k c=1n", ".end"]
