@@ -9,7 +9,7 @@ needs OpenTURNS, installed with `pip install "pyuqspice[uq]"`.
 """
 import importlib
 
-__version__ = "0.1.1"
+__version__ = "0.2.0"
 __author__ = "Karol Niewiadomski"
 __email__ = "niewiadomski.k@wp.pl"
 
