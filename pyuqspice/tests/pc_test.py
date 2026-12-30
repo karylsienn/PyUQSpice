@@ -33,6 +33,62 @@ class InputDistributionTests(unittest.TestCase):
         self.assertAlmostEqual(self.marginal("beta", a=2, b=3).getMean()[0], 0.4)
         self.assertAlmostEqual(self.marginal("beta", a=2, b=3, min=10, max=20).getMean()[0], 14)
 
+    def test_truncated_normal(self):
+        marginal = self.marginal("truncatednormal", mu=100e-9, var=25e-18, min=95e-9, max=110e-9)
+        self.assertEqual((marginal.getRange().getLowerBound()[0], marginal.getRange().getUpperBound()[0]), (95e-9, 110e-9))
+        self.assertAlmostEqual(marginal.computeCDF(100e-9), 0.341345 / (0.341345 + 0.477250), places=5)
+
+    def test_openturns_distributions(self):
+        ot.RandomGenerator.SetSeed(0)
+        for c in (ot.TruncatedNormal(100e-9, 5e-9, 90e-9, 110e-9), ot.LogNormal(np.log(100e-9), 0.05, 0),
+                  ot.Distribution(ot.Triangular(90e-9, 100e-9, 110e-9)), ot.UserDefined([[90e-9], [100e-9], [110e-9]])):
+            with self.subTest(c.getClassName()):
+                architect = PCArchitect({"C": c, "R": variable("uniform", min=0.9, max=1.1)})
+                x = architect.experimental_designer.get_lhs_design_pandas(100)
+                y = pd.DataFrame({"y": np.log(x.C * 1e7) * x.R})
+                architect.compute_pc_expansion(x, y)
+                self.assertGreater(architect.get_fit_quality()["y"][0], 0.999)
+                self.assertAlmostEqual(architect.get_mean()["y"][0], y["y"].mean(), delta=0.003)
+                self.assertGreater(architect.get_total_sobol_indices()["C"]["y"][0], 0.9)
+
+    def test_joint_distribution_is_not_a_variable(self):
+        with self.assertRaisesRegex(ValueError, "one-dimensional"):
+            ExperimentalDesigner({"X": ot.Normal(2)})
+
+
+class DependentInputTests(unittest.TestCase):
+
+    def setUp(self):
+        ot.RandomGenerator.SetSeed(0)
+        correlation = ot.CorrelationMatrix(2)
+        correlation[0, 1] = 0.8
+        self.variables = {"X1": variable("normal", mu=10, sd=1), "X2": variable("normal", mu=20, sd=2)}
+        self.architect = PCArchitect(self.variables, copula=ot.NormalCopula(correlation))
+        self.x = self.architect.experimental_designer.get_lhs_design_pandas(1000)
+
+    def test_design(self):
+        self.assertEqual(list(self.x.columns), ["X1", "X2"])
+        np.testing.assert_allclose(self.x.mean(), [10, 20], atol=0.1)
+        np.testing.assert_allclose(self.x.std(), [1, 2], rtol=0.05)
+        self.assertAlmostEqual(self.x.corr().iloc[0, 1], 0.8, delta=0.03)
+
+    def test_analysis(self):
+        self.architect.compute_pc_expansion(self.x, pd.DataFrame({"sum": self.x.X1 + self.x.X2}))
+        self.assertAlmostEqual(self.architect.get_mean()["sum"][0], 30, delta=1e-6)
+        interval = self.architect.get_confidence_interval(95)
+        # The variance is 1 + 4 + 2 * 0.8 * 2, and would be 5 for independent inputs
+        self.assertAlmostEqual(interval["upper"]["sum"][0] - interval["lower"]["sum"][0], 2 * 1.96 * 8.2 ** 0.5, delta=0.3)
+        self.assertGreater(self.architect.get_fit_quality()["sum"][0], 0.999)
+        with self.assertRaisesRegex(ValueError, "only defined for independent inputs"):
+            self.architect.get_total_sobol_indices()
+        with self.assertRaisesRegex(ValueError, "only defined for independent inputs"):
+            PCArchitect(self.variables).get_total_sobol_indices(self.architect.pc_expansion)
+
+    def test_wrong_copula(self):
+        for copula in (ot.NormalCopula(3), ot.Normal(2)):
+            with self.assertRaisesRegex(ValueError, "with 2 components"):
+                ExperimentalDesigner(self.variables, copula)
+
 
 class ExpansionNameTests(unittest.TestCase):
 

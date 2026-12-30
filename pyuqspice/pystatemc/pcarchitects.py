@@ -11,10 +11,18 @@ DISTR_KEY = 'distribution'
 PARAM_KEY = 'parameters'
 
 
-def _normal(p: dict) -> ot.Normal:
+def _standard_deviation(p: dict) -> float:
     if ('sd' in p) == ('var' in p):
         raise ValueError("Give a normal variable either 'sd' (standard deviation) or 'var' (variance).")
-    return ot.Normal(p['mu'], p['sd'] if 'sd' in p else p['var'] ** 0.5)
+    return p['sd'] if 'sd' in p else p['var'] ** 0.5
+
+
+def _normal(p: dict) -> ot.Normal:
+    return ot.Normal(p['mu'], _standard_deviation(p))
+
+
+def _truncated_normal(p: dict) -> ot.TruncatedNormal:
+    return ot.TruncatedNormal(p['mu'], _standard_deviation(p), p['min'], p['max'])
 
 
 def _beta(p: dict) -> ot.Beta:
@@ -25,6 +33,7 @@ def _beta(p: dict) -> ot.Beta:
 # To support another distribution, add a function that builds it from its parameters.
 DISTRIBUTION_BUILDERS = {
     'NORMAL': _normal,
+    'TRUNCATEDNORMAL': _truncated_normal,
     'UNIFORM': lambda p: ot.Uniform(p['min'], p['max']),
     'BETA': _beta,
     'GAMMA': lambda p: ot.Gamma(p['alpha'], p['beta']),
@@ -47,18 +56,30 @@ class ExperimentalDesigner:
     """
     Builds the joint input distribution and samples it.
 
-    `variables` maps each name to `{'distribution': name, 'parameters': {...}}`, with these parameters:
+    `variables` maps each name to a one-dimensional distribution of OpenTURNS, such as `ot.Triangular(9, 10, 11)`,
+    or to `{'distribution': name, 'parameters': {...}}`, with these parameters:
 
     * normal: `mu`, and either `sd` (standard deviation) or `var` (variance)
+    * truncatednormal: the same, and the bounds `min` and `max`. `mu` and `sd` are those before the truncation.
     * uniform: `min`, `max`
     * beta: shapes `a`, `b`, and optionally the bounds `min` (default 0) and `max` (default 1)
     * gamma: shape `alpha`, rate `beta`
+
+    The variables are independent, unless a `copula` of OpenTURNS describes how they depend on each other,
+    for example `ot.NormalCopula(correlation_matrix)`. Its components have the order of the `variables`.
     """
 
-    def __init__(self, variables: dict):
+    def __init__(self, variables: dict, copula: ot.Distribution | None = None):
         self.variables = {k: self._recognize_distributions(v) for k, v in variables.items()}
         distribution_class = getattr(ot, 'ComposedDistribution', None) or ot.JointDistribution
-        self.distribution = distribution_class([v for v in self.variables.values()])
+        marginals = list(self.variables.values())
+        if copula is None:
+            self.distribution = distribution_class(marginals)
+        else:
+            if not copula.isCopula() or copula.getDimension() != len(marginals):
+                raise ValueError(f"`copula` has to be a copula of OpenTURNS with {len(marginals)} components, "
+                                 "one for each variable.")
+            self.distribution = distribution_class(marginals, copula)
         self.distribution.setDescription([k for k in self.variables.keys()])
         self.input_dimension = self.distribution.getDimension()
 
@@ -71,12 +92,22 @@ class ExperimentalDesigner:
         return pd.DataFrame(np.asarray(design), columns=self.variables.keys())
 
     def _get_lhs_design(self, sample_size: int):
-        experiment = ot.LHSExperiment(self.distribution, sample_size)
-        samples = experiment.generate()
+        if self.distribution.hasIndependentCopula():
+            return ot.LHSExperiment(self.distribution, sample_size).generate()
+        # OpenTURNS has no such design for dependent variables, so one for independent variables is transformed.
+        independent = ot.Normal(self.input_dimension)
+        transformation = ot.DistributionTransformation(independent, self.distribution)
+        samples = transformation(ot.LHSExperiment(independent, sample_size).generate())
+        samples.setDescription(self.distribution.getDescription())
         return samples
 
     @staticmethod
-    def _recognize_distributions(var: dict):
+    def _recognize_distributions(var: dict | ot.Distribution):
+        if isinstance(var, (ot.Distribution, ot.DistributionImplementation)):
+            if var.getDimension() != 1:
+                raise ValueError("The distribution of a variable has to be one-dimensional. "
+                                 "Use `copula` for variables that depend on each other.")
+            return var
         build = DISTRIBUTION_BUILDERS.get(var[DISTR_KEY].upper())
         if build is None:
             raise ValueError(f"The only accepted distributions are: {', '.join(ACCEPTED_DISTRIBUTIONS)}.")
@@ -87,7 +118,7 @@ class PCArchitect:
     """
     Fits Polynomial Chaos Expansions.
 
-    `variables` is described in `ExperimentalDesigner`. `q` (0 < q <= 1) controls how many interaction terms
+    `variables` and `copula` are described in `ExperimentalDesigner`. `q` (0 < q <= 1) controls how many interaction terms
     are kept: 1 keeps every term up to the maximum total degree, and smaller values drop interactions first.
     At the default degree of 3, q = 0.75 keeps all pairwise products and q = 0.5 keeps no interactions.
     """
@@ -95,11 +126,11 @@ class PCArchitect:
     # `compute_pc_expansion` warns if the Q2 of an expansion is below this limit
     WARN_BELOW_Q2 = 0.9
 
-    def __init__(self, variables: dict, q: float = 0.75):
+    def __init__(self, variables: dict, q: float = 0.75, copula: ot.Distribution | None = None):
         self.pc_expansion = None
         self._max_total_degree = None
         self._points = None  # The times or frequencies of the expansions
-        self.experimental_designer = ExperimentalDesigner(variables)
+        self.experimental_designer = ExperimentalDesigner(variables, copula)
         self.input_dimension = self.experimental_designer.input_dimension
 
         poly_coll = ot.PolynomialFamilyCollection(self.input_dimension)
@@ -266,13 +297,17 @@ class PCArchitect:
         In case the pc_expansion is not given, the function uses internal pc_expansion of the PCArchitect instance.
         The format of the returning dictionary is as follows: `{input_var1: DataFrame, input_var2: DataFrame etc.}`
         The rows of the single dataframes correspond to the x-axis and the columns represent the output variables.
+
+        Raises a ValueError if the inputs depend on each other, because the influence of one of them
+        can then not be separated from the others.
         """
         if not pc_expansion and not self.pc_expansion:
             raise ValueError("There is no Polynomial Chaos expansions to compute the Sobol indices.")
-        elif pc_expansion:
-            sobol_indices = [ot.FunctionalChaosSobolIndices(pc) for pc in pc_expansion]
-        else:
-            sobol_indices = [ot.FunctionalChaosSobolIndices(pc) for pc in self.pc_expansion]
+        pc_expansion = pc_expansion or self.pc_expansion
+        if not pc_expansion[0].getDistribution().hasIndependentCopula():
+            raise ValueError("Sobol indices are only defined for independent inputs, but these depend on each other. "
+                             "The mean and the confidence intervals are still valid.")
+        sobol_indices = [ot.FunctionalChaosSobolIndices(pc) for pc in pc_expansion]
         metamodel_0 = sobol_indices[0].getFunctionalChaosResult().getMetaModel()
         # Get the dimensions
         input_dimension = metamodel_0.getInputDimension()

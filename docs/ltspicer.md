@@ -87,6 +87,29 @@ reader = NGSpiceRunner().run("filter.cir", timeout=None).read("ac")
 reader.get_trace("V(out)", step=1)                  # result of the first row
 ```
 
+## LTspice netlists in NGSpice
+
+`NGSpiceRunner(compatibility="ltpsa")` lets NGSpice accept more of the LTspice syntax, but not all of it. NGSpice 42 still
+stops at parasitics that are written on the line of a capacitor or an inductor, with `unknown parameter (rser)`.
+Write them as separate elements:
+
+```spice
+* C1 a b 100n Rser=0.1 Lser=15n
+C1 a c1_1 100n
+RC1_s c1_1 c1_2 0.1
+LC1_s c1_2 b 15n
+
+* L1 a b 47u Rser=10m Rpar=5k Cpar=20p
+L1 a l1_1 47u
+RL1_s l1_1 b 10m
+RL1_p a b 5k
+CL1_p a b 20p
+```
+
+LTspice gives an inductor without `Rser` a series resistance of 1 mΩ, unless it is coupled to others by a `K` line, and
+by default some damping if it has no `Rpar`. NGSpice does neither, so add them if they matter for your circuit.
+Also remove `.step` lines and use `NGSpiceSweeper` instead.
+
 ## Large files
 
 `RawReader(path, memmap=True)` maps the file instead of loading it, so that only the used parts are read.

@@ -143,7 +143,21 @@ pc.validate(new_samples, new_results)     # the same, from simulations that were
 In this example Q2 is at least 0.96, and lowest near the resonance.
 
 With LTspice, use `LTSpiceRunner` and `Sweeper` instead. The sweep then becomes a `.step` command.
-Tolerances can be normal, uniform, beta or gamma distributed, and are assumed to be independent.
+
+Tolerances can be normal, truncated normal, uniform, beta or gamma distributed, or have any one-dimensional
+distribution of OpenTURNS. They are independent, unless you describe the dependence with a copula, for example for
+two capacitors from the same batch:
+
+```python
+import openturns as ot
+
+correlation = ot.CorrelationMatrix(2)
+correlation[0, 1] = 0.8
+capacitor = {"distribution": "truncatednormal", "parameters": {"mu": 100e-9, "sd": 5e-9, "min": 90e-9, "max": 110e-9}}
+pc = PCArchitect({"C1": capacitor, "C2": capacitor}, copula=ot.NormalCopula(correlation))
+```
+
+There are no Sobol indices for dependent tolerances, because their influences cannot be separated.
 
 ## Simulators
 
